@@ -1296,6 +1296,19 @@ e hi 2>/dev/null; echo rc=$?'
 same_as_bash "printf -v (#30)"                      'printf -v z "%s-%d" hi 5; echo "[$z]"; printf -v z "%s\n" a b; printf "[%s]" "$z"; printf -v z -- "%s" x; echo "[$z]"'
 same_as_bash "quoted glob chars beside a glob (#35)" 'mkdir -p "g35/[id]"; touch "g35/[id]/p.ts" "g35/x*y"; echo "g35/[id]"/* g35/"x*"* "g35"/*; rm -r g35'
 
+# An unquoted expansion in command position is field-split like any word:
+# the first field is the command, the rest lead its arguments (from 2753c7d).
+same_as_bash "cmd-position \$B splits"       'B="echo hi there"; $B'
+same_as_bash "cmd-position \$B + args"       'B="printf [%s]"; $B a b; echo'
+same_as_bash "cmd-position \$B function"     'f(){ echo "f:$#:$1"; }; B="f a b"; $B'
+same_as_bash "cmd-position \$(cmd) splits"   '$(echo echo cs) x'
+same_as_bash "cmd-position backticks split" '`echo echo bt`'
+same_as_bash "cmd-position empty is dropped" 'B=; $B echo hi; $B; echo rc=$?'
+same_as_bash "cmd-position \"\$B\" is one word" 'B="echo hi"; "$B" 2>&1 | grep -c "echo hi"'
+same_as_bash "cmd-position \$B in pipeline"  'B="tr a b"; echo aa | $B'
+same_as_bash "cmd-position \$B not aliased"  'shopt -s expand_aliases; alias e="echo ALIAS"; B="e"; $B 2>&1 | grep -c ALIAS'
+same_as_bash "cmd-position mixed quoting"    'B="printf [%s]"; $B"x" y 2>/dev/null; echo " rc=$?"; c=ec; ${c}ho "a  b"'
+
 # Invocation: same argv to both shells. -c is a boolean flag and the command
 # is the first operand, so options may follow it. Claude Code runs
 # `$SHELL -c -l '<cmd>'`; zish used to take `-l` as the command string.

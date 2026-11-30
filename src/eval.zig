@@ -1028,8 +1028,17 @@ pub fn evaluateCommand(shell: *Shell, node: *const ast.AstNode) !u8 {
         }
     }
 
+    // An unquoted expansion in command position is a word like any other: it
+    // is field-split and globbed, the first field names the command and the
+    // rest lead the arguments (bash: `B="ls -l"; $B` runs ls with -l). Fields
+    // that come back empty vanish, so `$empty echo hi` runs echo, and a
+    // command made only of empty expansions does nothing. A name produced by
+    // expansion is never alias-expanded: aliases are lexical.
+    const name_from_expansion = cmd_children[0].node_type == .word and
+        std.mem.indexOfAny(u8, raw_cmd, "$`") != null;
+
     // expand command name (for ~/path/to/cmd)
-    const cmd_name_result = try shell.expandVariablesZ(raw_cmd);
+    const cmd_name_result = try shell.expandVariablesZ(if (name_from_expansion) "" else raw_cmd);
     defer cmd_name_result.deinit(shell.allocator);
     var cmd_name = cmd_name_result.slice;
     // set when `command NAME ...` strips its prefix: NAME then resolves as an
@@ -1038,7 +1047,7 @@ pub fn evaluateCommand(shell: *Shell, node: *const ast.AstNode) !u8 {
 
     // alias expansion - substitute alias value for command name
     // but prevent infinite recursion for self-referencing aliases like "alias ls='ls --color=auto'"
-    if (aliasFor(shell, cmd_name)) |alias_value| {
+    if (if (name_from_expansion) null else aliasFor(shell, cmd_name)) |alias_value| {
         // check if alias value starts with the same command (self-reference)
         const first_word_end = std.mem.indexOfScalar(u8, alias_value, ' ') orelse alias_value.len;
         const first_word = alias_value[0..first_word_end];
@@ -1064,7 +1073,7 @@ pub fn evaluateCommand(shell: *Shell, node: *const ast.AstNode) !u8 {
     }
 
     // get extra args from self-referencing alias (e.g., "--color=auto" from "ls --color=auto")
-    const alias_extra_args = if (aliasFor(shell, cmd_name)) |alias_value| blk: {
+    const alias_extra_args = if (if (name_from_expansion) null else aliasFor(shell, cmd_name)) |alias_value| blk: {
         const first_word_end = std.mem.indexOfScalar(u8, alias_value, ' ') orelse alias_value.len;
         const first_word = alias_value[0..first_word_end];
         if (std.mem.eql(u8, first_word, cmd_name) and first_word_end < alias_value.len) {
@@ -1081,13 +1090,22 @@ pub fn evaluateCommand(shell: *Shell, node: *const ast.AstNode) !u8 {
         expanded_args.deinit(shell.allocator);
     }
 
-    try expanded_args.append(shell.allocator, try shell.allocator.dupeSentinel(u8, cmd_name, 0));
-
     // Scratch list reused per argument by the shared expansion pipeline.
     var fields: std.ArrayList([]const u8) = .empty;
     defer {
         for (fields.items) |f| shell.allocator.free(f);
         fields.deinit(shell.allocator);
+    }
+
+    if (name_from_expansion) {
+        try expandUnquotedWordInto(shell, raw_cmd, &fields);
+        for (fields.items) |field| {
+            try expanded_args.append(shell.allocator, try shell.allocator.dupeSentinel(u8, field, 0));
+        }
+        for (fields.items) |f| shell.allocator.free(f);
+        fields.clearRetainingCapacity();
+    } else {
+        try expanded_args.append(shell.allocator, try shell.allocator.dupeSentinel(u8, cmd_name, 0));
     }
 
     // insert alias extra args (e.g., "--color=auto")
@@ -1157,6 +1175,12 @@ pub fn evaluateCommand(shell: *Shell, node: *const ast.AstNode) !u8 {
         for (fields.items) |field| {
             try expanded_args.append(shell.allocator, try shell.allocator.dupeSentinel(u8, field, 0));
         }
+    }
+
+    if (name_from_expansion) {
+        // Every word expanded to nothing: no command to run.
+        if (expanded_args.items.len == 0) return 0;
+        cmd_name = expanded_args.items[0];
     }
 
     // xtrace: print expanded command before execution (to stderr)
