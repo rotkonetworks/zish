@@ -1288,7 +1288,8 @@ same_as_bash "\${x%\"pat\"} quote removal (#26)"      'x=abc; echo ${x%"c"} ${x#
 same_as_bash "process substitution order (#27)"     'cat <(echo 1) <(echo 2) <(echo 3); diff <(echo a) <(echo b); echo rc=$?'
 same_as_bash "< <(cmd) and > >(cmd) redirects (#27)" 'n=0; while read -r l; do n=$((n+1)); done < <(printf "a\nb c\n"); echo n=$n; wc -l < <(seq 3); echo hi > >(cat); sleep 0.1'
 same_as_bash "quoted paren inside \$(...) (#28)"     'x=$(echo "("); echo "[$x]"; echo "$(echo ")")" $(echo '"')'"' "(" \( ) "a$(echo "b(c")d" $(echo $(echo "x)"))'
-same_as_bash "shopt expand_aliases/nullglob (#29,#31)" 'shopt -q nullglob; echo $?; shopt -s nullglob; echo [*.zz_none]; shopt -u nullglob; shopt -u extglob; echo $?; shopt -p nullglob; shopt nullglob; echo $?; shopt -s expand_aliases; alias e=echo
+# (not the plain `shopt NAME` listing: its column width differs by bash version)
+same_as_bash "shopt expand_aliases/nullglob (#29,#31)" 'shopt -q nullglob; echo $?; shopt -s nullglob; echo [*.zz_none]; shopt -u nullglob; shopt -u extglob; echo $?; shopt -p nullglob; shopt -q nullglob; echo $?; shopt -s expand_aliases; alias e=echo
 e aliased'
 same_as_bash "no alias expansion in -c (#31)"       'alias e=echo
 e hi 2>/dev/null; echo rc=$?'
