@@ -19,8 +19,11 @@
 //!
 //! Supported forms: `-v`, `--verbose`, `-d VALUE`, `--file VALUE`,
 //! `--file=VALUE`, and `--` to force the rest to be positional.
-//! Deliberately absent: clustered short flags (`-abc`), optional values,
-//! repeated-flag counting. Add them when something needs them.
+//! Clustered short flags (`-lc`) are accepted when every letter but the last
+//! is boolean; the last may take a value (`-ld FILE`). `bash -lc` is how many
+//! tools invoke a shell, so a shell must take it.
+//! Deliberately absent: optional values, repeated-flag counting, an attached
+//! short value (`-dFILE`). Add them when something needs them.
 
 const std = @import("std");
 
@@ -103,9 +106,25 @@ pub fn parse(spec: []const Flag, argv: []const []const u8) Error!Result {
         const is_long = arg[1] == '-';
         const body = if (is_long) arg[2..] else arg[1..];
 
+        // -abc: all but the last letter must be boolean flags.
+        if (!is_long and body.len > 1) {
+            for (body[0 .. body.len - 1]) |ch| {
+                const n = shortIndex(spec, ch) orelse {
+                    r.bad_arg = arg;
+                    return Error.UnknownFlag;
+                };
+                if (spec[n].takes_value) {
+                    r.bad_arg = arg;
+                    return Error.UnknownFlag;
+                }
+                r.set[n] = true;
+            }
+        }
+        const last_short: []const u8 = if (!is_long and body.len > 1) body[body.len - 1 ..] else body;
+
         // --name=value
         var inline_value: ?[]const u8 = null;
-        var name = body;
+        var name = if (is_long) body else last_short;
         if (is_long) {
             if (std.mem.indexOfScalar(u8, body, '=')) |eq| {
                 name = body[0..eq];
@@ -147,6 +166,11 @@ pub fn parse(spec: []const Flag, argv: []const []const u8) Error!Result {
     }
 
     return r;
+}
+
+fn shortIndex(spec: []const Flag, ch: u8) ?usize {
+    for (spec, 0..) |f, n| if (f.short == ch) return n;
+    return null;
 }
 
 /// Render `--help` text into `buf`, returning the used slice.
@@ -261,6 +285,22 @@ test "flags after a value are still parsed" {
     const r = try parse(&test_spec, av(&.{ "zish", "-d", "/tmp/l", "-h" }));
     try std.testing.expect(r.isSet("help"));
     try std.testing.expectEqualStrings("/tmp/l", r.value("debug-log-file").?);
+}
+
+test "clustered short flags" {
+    const r = try parse(&test_spec, av(&.{ "zish", "-hv" }));
+    try std.testing.expect(r.isSet("help"));
+    try std.testing.expect(r.isSet("version"));
+
+    // The last letter may take a value.
+    const r2 = try parse(&test_spec, av(&.{ "zish", "-hd", "/tmp/l", "x" }));
+    try std.testing.expect(r2.isSet("help"));
+    try std.testing.expectEqualStrings("/tmp/l", r2.value("debug-log-file").?);
+    try std.testing.expectEqualStrings("x", r2.positionals[0]);
+
+    // A value-taking flag in the middle is an error, not a silent misparse.
+    try std.testing.expectError(Error.UnknownFlag, parse(&test_spec, av(&.{ "zish", "-dh", "/tmp/l" })));
+    try std.testing.expectError(Error.UnknownFlag, parse(&test_spec, av(&.{ "zish", "-hZ" })));
 }
 
 test "renderHelp lists every flag" {

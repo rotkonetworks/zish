@@ -286,6 +286,20 @@ def _(sh):
     expect_soon(sh, "42")
 
 
+@test("not-found honours 2>/dev/null; typo hint stays at the prompt")
+def _(sh):
+    # The message used to come from the parent shell, on stdout, ignoring the
+    # command's own redirections. It now comes from the exec-failed child on
+    # its fd 2 — so 2>/dev/null silences it — and the "did you mean" hint is
+    # still offered to a person at the prompt.
+    sh.sendline("gti_zz 2>/dev/null; echo st=$?")
+    out = expect_soon(sh, "st=127")
+    assert "command not found" not in clean(out), \
+        f"not-found message ignored 2>/dev/null: {clean(out)[-300:]!r}"
+    sh.sendline("gti")
+    expect_soon(sh, "did you mean: git?")
+
+
 @test("exit status is tracked")
 def _(sh):
     sh.sendline("false")

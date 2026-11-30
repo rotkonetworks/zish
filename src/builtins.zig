@@ -1656,16 +1656,11 @@ fn eval(shell: *Shell, args: []const []const u8) !u8 {
         }
     }
 
-    var p = parser.Parser.init(cmd[0..pos], shell.allocator) catch return 1;
-    defer p.deinit();
-
-    const tree = p.parse() catch {
-        try shell.stderr().writeAll("eval: parse error\n");
-        return 1;
-    };
-
-    const eval_mod = @import("eval.zig");
-    return try eval_mod.evaluateAst(shell, tree);
+    // Through the shell's one command owner, not a private parser: it is
+    // what turns `<<EOF ... EOF` into a redirect, so a heredoc inside eval
+    // (every command Claude Code runs is `eval '...'`) works as it does at
+    // top level.
+    return shell.executeCommand(cmd[0..pos]);
 }
 
 fn exec(shell: *Shell, args: []const []const u8) !u8 {
@@ -1674,13 +1669,41 @@ fn exec(shell: *Shell, args: []const []const u8) !u8 {
         return 1;
     }
 
-    const cmd_name = args[1];
+    // Options (bash): `-a NAME` sets argv[0], `-l` prefixes it with '-' (login
+    // convention), `--` ends options. `exec -a NAME` is how multi-call
+    // binaries are dispatched by name — Claude Code's snapshot routes grep and
+    // find through `(exec -a ugrep claude ...)`.
+    var i: usize = 1;
+    var argv0_name: ?[]const u8 = null;
+    var login_dash = false;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--")) {
+            i += 1;
+            break;
+        } else if (std.mem.eql(u8, a, "-a")) {
+            if (i + 1 >= args.len) {
+                try shell.stderr().writeAll("exec: -a: option requires an argument\n");
+                return 2;
+            }
+            i += 1;
+            argv0_name = args[i];
+        } else if (std.mem.eql(u8, a, "-l")) {
+            login_dash = true;
+        } else break;
+    }
+    if (i >= args.len) return 0; // options only: nothing to exec (bash)
+
+    const cmd_name = args[i];
     const full_path = shell.lookupCommand(cmd_name) orelse cmd_name;
 
     // Sized to the command rather than to a fixed array: a longer argv is not an
     // error, it is just a longer argv. The process is replaced or exits below,
     // so the store is deliberately not freed.
-    const argv_store = try argv_mod.fromSlices(shell.allocator, args[1..]);
+    const argv_slices = try shell.allocator.dupe([]const u8, args[i..]);
+    const base = argv0_name orelse cmd_name;
+    argv_slices[0] = if (login_dash) try std.mem.concat(shell.allocator, u8, &.{ "-", base }) else base;
+    const argv_store = try argv_mod.fromSlices(shell.allocator, argv_slices);
     const argv = argv_store.view();
     // Pass the shell's full environment (exported vars set this session), not the
     // raw process environ — otherwise `FOO=1; exec env` loses FOO.
@@ -1689,11 +1712,13 @@ fn exec(shell: *Shell, args: []const []const u8) !u8 {
         @as([*:null]const ?[*:0]const u8, @ptrCast(std.c.environ));
 
     const path_z = try shell.allocator.dupeZ(u8, full_path);
-    compat.posix.execvpeZ(path_z.ptr, argv, envp) catch {
-        shell.stderr().print("exec: {s}: command not found\n", .{cmd_name}) catch {};
-        compat.posix.exit(126);
-    };
-    unreachable;
+    // execvpeZ returns an error value; it never returns on success.
+    const err = compat.posix.execvpeZ(path_z.ptr, argv, envp);
+    // bash: 127 and "not found" when nothing was found, 126 otherwise.
+    const missing = err == error.FileNotFound or err == error.NotDir;
+    shell.stderr().print("exec: {s}: {s}\n", .{ cmd_name, if (missing) "not found" else "cannot execute" }) catch {};
+    shell.stderr().flush() catch {};
+    compat.posix.exit(if (missing) 127 else 126);
 }
 
 // ============ info builtins ============
@@ -1752,14 +1777,17 @@ fn hash(shell: *Shell, args: []const []const u8) !u8 {
         return 0;
     }
 
+    // `hash NAME` remembers NAME silently and fails when it is not found
+    // (bash). Scripts probe with `if hash rg 2>/dev/null`: printing the path
+    // to stdout, or returning 0 for a miss, breaks that idiom.
+    var status: u8 = 0;
     for (args[1..]) |name| {
-        if (shell.lookupCommand(name)) |path| {
-            try shell.stdout().print("{s}={s}\n", .{ name, path });
-        } else {
+        if (shell.lookupCommand(name) == null) {
             try shell.stderr().print("hash: {s}: not found\n", .{name});
+            status = 1;
         }
     }
-    return 0;
+    return status;
 }
 
 fn history(shell: *Shell, args: []const []const u8) !u8 {

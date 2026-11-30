@@ -61,7 +61,8 @@ pub const Parser = struct {
     const Self = @This();
 
     pub fn init(input: []const u8, allocator: std.mem.Allocator) !Self {
-        const lex = try lexer.Lexer.init(input);
+        var lex = try lexer.Lexer.init(input, allocator);
+        errdefer lex.deinit();
 
         return Self{
             .lexer = lex,
@@ -77,7 +78,18 @@ pub const Parser = struct {
         };
     }
 
+    /// A case pattern keeps its token's quoting: `"*"` and `'['` match
+    /// literally, so the node type must say they were quoted.
+    fn patternNode(self: *Self, tok: lexer.Token) !*const ast.AstNode {
+        return switch (tok.ty) {
+            .DoubleQuotedString => self.builder.createdoublequoted(tok.value, tok.line, tok.column),
+            .String => self.builder.createstring(tok.value, tok.line, tok.column),
+            else => self.builder.createword(tok.value, tok.line, tok.column),
+        };
+    }
+
     pub fn deinit(self: *Self) void {
+        self.lexer.deinit();
         self.builder.deinit();
     }
 
@@ -931,7 +943,7 @@ pub const Parser = struct {
         }
         {
             const tok = self.current_token;
-            try branches.append(allocator, try self.builder.createword(tok.value, tok.line, tok.column));
+            try branches.append(allocator, try self.patternNode(tok));
         }
         try self.nextToken();
 
@@ -944,7 +956,7 @@ pub const Parser = struct {
                 return error.UnexpectedToken;
             }
             const tok = self.current_token;
-            try branches.append(allocator, try self.builder.createword(tok.value, tok.line, tok.column));
+            try branches.append(allocator, try self.patternNode(tok));
             try self.nextToken();
         }
 

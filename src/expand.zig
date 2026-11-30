@@ -766,6 +766,10 @@ pub fn allocOpt(sh: *Shell, input: []const u8, expand_tilde: bool) ![]const u8 {
                 try result.append(sh.allocator, '`');
                 i = cmd_start;
             }
+        } else if (input[i] == lexer.QUOTE_BEGIN or input[i] == lexer.QUOTE_END) {
+            // Quoted-region markers only matter to field splitting (eval.zig
+            // walkWord); a flat expansion drops them.
+            i += 1;
         } else if (input[i] == lexer.LIT_DOLLAR) {
             // Escaped '$' - emit literally, do not expand.
             try result.append(sh.allocator, '$');
@@ -868,7 +872,10 @@ fn captureInternal(sh: *Shell, command: []const u8) ![]const u8 {
     sh.stdout().flush() catch {};
     try compat.posix.dup2(capfd, compat.posix.STDOUT_FILENO);
 
-    _ = sh.executeCommandInternal(command) catch {};
+    // executeCommand, not executeCommandInternal: it owns heredoc
+    // preprocessing, so "$(cat <<'EOF' ... EOF)" (the git commit -m idiom)
+    // gets its body instead of running each body line as a command.
+    _ = sh.executeCommand(command) catch {};
     sh.stdout().flush() catch {};
 
     // Restore stdout, then read the capture back from the start.

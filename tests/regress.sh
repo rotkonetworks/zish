@@ -864,7 +864,7 @@ same_as_bash "shebang still execs"         'printf "#!/bin/sh\necho shebang\n" >
 # A binary is not a shell script either: parsing its bytes reported a syntax
 # error for something that was never shell syntax. bash refuses it (126).
 same_as_bash "binary executable refused"   'printf "ELF\0\0\0\0\0\0\0" > binb.$$; chmod +x binb.$$; ./binb.$$; echo rc=$?; rm -f binb.$$'
-expect "missing command stays 127"         "zish: ./nosuch_cmd_zz: command not found" 127 './nosuch_cmd_zz'
+same_as_bash "missing command stays 127"   './nosuch_cmd_zz 2>/dev/null; echo $?'
 
 # Builtin diagnostics go to stderr (bash parity): 2>/dev/null silences them and
 # command substitution does not capture them.
@@ -1195,6 +1195,115 @@ same_as_bash "echo \$x noglob keeps pattern" 'x="*"; set -f; echo $x'
 same_as_bash "\$\$ same in subshell"         'a=$$; (b=$$; [ $a = $b ] && echo same)'
 same_as_bash "\$\$ same in cmd subst"        'a=$$; [ "$(echo $$)" = $a ] && echo same'
 same_as_bash "glob after \$\$ expansion"     'touch zz_$$_a zz_$$_b; ls zz_$$_* | wc -l; rm -f zz_$$_*'
+
+# A sandbox flag after the -c command is an operand under bash rules; zish
+# refuses rather than silently running unsandboxed (it used to be honoured).
+if "$ZISH" -c 'echo ran' --profile readonly >/dev/null 2>&1; then
+    report_fail "sandbox flag after -c command refused" "exit 2" "ran" "zish -c CMD --profile readonly"
+else report_pass "sandbox flag after -c command refused"; fi
+
+# Exec failure is reported by the child on its own fd 2, after redirections.
+# zish used to print "command not found" from the parent to *stdout* on any
+# 127 exit: it ignored 2>/dev/null, leaked into $(...), and blamed real
+# programs that exit 127.
+same_as_bash "not-found message honours 2>/dev/null"   'nosuch_zz 2>&1 >/dev/null | wc -l; nosuch_zz 2>/dev/null; echo $?'
+same_as_bash "not-found message not captured by \$()"  'x=$(nosuch_zz 2>/dev/null); echo "[$x]"; x=$(nosuch_zz); echo "[$x]"'
+same_as_bash "real exit 127 is not 'not found'"        'sh -c "exit 127" 2>&1; echo $?'
+same_as_bash "not found in pipeline reports"           '{ nosuch_zz | cat; } 2>&1 | sed "s/.*: //"'
+same_as_bash "exec failure reasons + status"           'for c in nosuch_zz ./nosuch_zz /etc/passwd /tmp; do $c 2>&1 | sed "s/.*: //"; $c 2>/dev/null; echo $?; done'
+
+# `hash NAME` is silent and fails on a miss; the `if ! hash rg` probe in
+# Claude Code's shell snapshot printed `rg=/path` before every command.
+same_as_bash "hash NAME is silent, fails on miss"    'hash ls; echo $?; hash nosuch_zz 2>/dev/null; echo $?; hash ls nosuch_zz 2>/dev/null; echo $?'
+
+# exec -a NAME sets argv[0] (multi-call binaries dispatch on it); Claude
+# Code's snapshot runs grep/find as `(exec -a ugrep claude ...)`.
+same_as_bash "exec -a sets argv[0]"     '(exec -a myname sh -c "echo \$0"); (exec -l -a nm sh -c "echo \$0"); (exec -a x -- sh -c "echo \$0 ok")'
+same_as_bash "exec not found: 127"      '(exec nosuch_zz) 2>/dev/null; echo $?'
+
+# Quoting inside a word survives expansion. The lexer marks the quoted
+# regions of a mixed word, and the field builder (eval.zig walkWord) splits and
+# globs only outside them. Before: "$x"b split, "*"$u globbed the directory,
+# and ${1+"$@"} (Claude Code's snapshot functions) kept literal quote chars.
+same_as_bash "single quotes in mixed word are literal"  "echo a'\$(echo X)'b a'\`echo X\`'b; printf '[%s]' a'\$HOME'b; echo"
+same_as_bash "quoted part of mixed word not split"     'x="p q"; printf "[%s]" "$x"b a"$x"b a'"'"'p q'"'"'$x; echo'
+same_as_bash "unquoted part of mixed word splits"      'x="p q"; y="r s"; printf "[%s]" $y"$x"; echo'
+same_as_bash "quoted glob char never globs"            'printf "[%s]" "*"$UNSET_ZZ '"'"'*'"'"'$UNSET_ZZ; echo'
+same_as_bash "unquoted glob next to quoted part globs" 'cd /etc && printf "[%s]" "/etc"/host* *"hosts"; echo'
+same_as_bash "empty quoted words are fields"           'printf "[%s]" "" '"''"' a""; echo'
+same_as_bash "\$@ zero args: \"\$@\" none, \"a\$@b\" one" 'set --; printf "[%s]" "$@"; echo "|"; printf "[%s]" "a$@b"; echo'
+same_as_bash "\${1+\"\$@\"} keeps fields"              'f(){ printf "[%s]" ${1+"$@"}; echo; }; f a "b c" d; f'
+same_as_bash "\"\${1+\$@}\" keeps fields"              'f(){ printf "[%s]" "${1+$@}"; echo; }; f a "b c"'
+same_as_bash "\${x:+\"w\"} \${x-\"w\"} operand quoting" 'x="p q"; printf "[%s]" ${x+"$x"} ${x:+"$x"} ${y-"$x"} ${y:-"$x"} ${y-"a b" c} ${x+$x}; echo'
+same_as_bash "\${a[@]+\"\${a[@]}\"} arrays"            'a=(x "y z"); printf "[%s]" ${a[@]+"${a[@]}"}; echo; b=(); printf "[%s]" ${b[@]+"${b[@]}"}; echo'
+same_as_bash "operand escapes and nesting"             'x="p q"; printf "[%s]" ${u-'"'"'a  b'"'"'} ${u-a\ b} ${u-"a\"b"} ${y:-${z:-"$x"}} ${u-"*"}; echo'
+same_as_bash "pre\"\$@\"post splits at params"         'set -- 1 "2 3"; printf "[%s]" ${1+pre"$@"post} pre"$@"post; echo'
+same_as_bash "mixed quoting in echo/test fast paths"   'echo "a"#b c'"'"'#'"'"'d; [ a"b" = ab ] && echo eq; v=$(echo a"b c"); echo "$v"'
+same_as_bash "tilde prefix with quotes not expanded"   'printf "[%s]" ~"/x"; echo'
+
+# Paths that bypass the expander must not leak the lexer's sentinel bytes:
+# the pipeline-stage direct exec, and the alias rewrite that lexes again.
+same_as_bash "mixed quoting in pipeline stage argv"   'echo a b | cut -d'"' '"' -f2; x=$(echo a b | cut -d'"' '"' -f1); echo "$x"; /bin/echo a"b c" '"'x y'"'z | cat'
+same_as_bash "alias rewrite keeps argument quoting"   'shopt -s expand_aliases 2>/dev/null; alias e=echo
+e a"b  c"d '"'x  y'"' "p  \$HOME \" q" a\$b'
+
+# Heredocs reach every command runner. eval and "$(...)" bypassed the heredoc
+# preprocessor (each body line ran as a command), and an unquoted body ignored
+# \$ \` \\ escapes. Claude Code runs everything as eval '...', and commits
+# with -m "$(cat <<'EOF' ... EOF)".
+same_as_bash "heredoc inside eval"               "eval 'cat <<EOF
+in eval \$((1+1))
+EOF'"
+same_as_bash "heredoc inside \"\$(...)\""         'x="$(cat <<'"'"'EOF'"'"'
+quoted "q" $HOME `x`
+EOF
+)"; printf "[%s]\n" "$x"; y="$(cat <<EOF
+v=$((2+3))
+EOF
+)"; echo "$y"'
+same_as_bash "unquoted heredoc backslash escapes" 'cat <<EOF
+lit=\$HOME b=\\ c=\` d=\x
+EOF'
+same_as_bash "parse error is not stdout"          'x=$(eval "fi" 2>/dev/null); echo "[$x]"'
+# zish-only: a body bash rejects at parse time; zish reports per substitution,
+# and the report must go to stderr, not into the captured value.
+expect "substitution parse error not captured" "[]" 0 'x=$(f(){ ; }) 2>/dev/null; echo "[$x]"'
+
+# Lexer: braces glued to quotes/expansions stay in the word (a stray `}` used
+# to become a RightBrace that silently dropped the rest of the line), quoted
+# braces are not brace syntax, $'...' text is literal, long tokens are whole.
+same_as_bash "brace glued to quotes keeps the line"   'echo {x,"y z"}; echo {a"b,c"}; x=a,b; echo {$x} {"$x",c} {${x},c} {"${x}",c} $x} a}b; echo end'
+same_as_bash "quoted braces are not brace syntax"     'echo '"'"'{a,b}'"'"' x'"'"'{1..3}'"'"'y \{a,b\} \*; eval '"'"'echo '"'"'"'"'"'"'"'"'{x,y}'"'"'"'"'"'"'"'"' {p,q}'"'"
+same_as_bash "brace after quoted prefix expands"      'cd /etc && ls -d '"'"'host'"'"'{s,name}'
+same_as_bash "\$'...' in a mixed word is literal"     'printf "[%s]" x$'"'"'a b'"'"'1 a$'"'"'$(echo X)'"'"'b; echo'
+same_as_bash "tokens longer than 1 KiB are whole"     "printf %s '$(head -c 3000 /dev/zero | tr '\0' x)' | wc -c; eval 'printf %s \"$(head -c 2500 /dev/zero | tr '\0' y)\" | wc -c'"
+# Patterns: quoted parts of a case / [[ == ]] pattern match literally.
+same_as_bash "[[ == ]] quoted pattern parts literal"  '[[ ax == a"*" ]] && echo m1; [[ a*x == a"*"x ]] && echo m2; [[ abx == a* ]] && echo m3; [[ abx == "a*" ]] || echo n4; p="a*"; [[ abc == $p ]] && echo m6; [[ abc == "$p" ]] || echo n7'
+same_as_bash "case quoted pattern parts literal"      'for w in ax "a*" "[" "a\\b"; do case $w in a"*") echo "1:$w";; "[") echo "2:$w";; '"'"'a\b'"'"') echo "3:$w";; "*") echo never;; *) echo "4:$w";; esac; done; p="a*"; case ax in "$p") echo q;; $p) echo u;; esac'
+
+# Invocation: same argv to both shells. -c is a boolean flag and the command
+# is the first operand, so options may follow it. Claude Code runs
+# `$SHELL -c -l '<cmd>'`; zish used to take `-l` as the command string.
+argv_same_as_bash() {
+    local name="$1"; shift
+    selected "$name" || { SKIP=$((SKIP + 1)); return; }
+    if [ ! -x "$BASH_BIN" ]; then SKIP=$((SKIP + 1)); return; fi
+    local got want gs ws
+    got=$(cd "$WORK" && timeout 10 "$ZISH" "$@" 2>/dev/null); gs=$?
+    want=$(cd "$WORK" && timeout 10 "$BASH_BIN" "$@" 2>/dev/null); ws=$?
+    if [ "$got" = "$want" ] && [ "$gs" = "$ws" ]; then
+        report_pass "$name"
+    else
+        report_fail "$name" "$want (status $ws)" "$got (status $gs)" "argv differential: $*"
+    fi
+}
+argv_same_as_bash "argv: -c CMD NAME ARG"        -c 'echo $0 $1' n x
+argv_same_as_bash "argv: -c -l CMD (options after -c)" -c -l 'echo $0:$1' a b
+argv_same_as_bash "argv: clustered -lc"          -lc 'echo lc $0' zz
+argv_same_as_bash "argv: -c -- CMD"              -c -- 'echo dd'
+argv_same_as_bash "argv: operand after CMD is \$0" -c 'echo $0' -l
+argv_same_as_bash "argv: -c without operand"     -c
+argv_same_as_bash "argv: --profile as a later argument passes through" -c 'printf "[%s]" "$@"' _ aws --profile prod
 
 # ---------------------------------------------------------------------------
 printf '\n'

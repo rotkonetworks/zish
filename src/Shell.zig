@@ -1666,6 +1666,8 @@ const expansion_char_table: [256]bool = blk: {
     // they need converting back to '$' / '`' during expansion.
     table[lexer.LIT_DOLLAR] = true;
     table[lexer.LIT_BACKTICK] = true;
+    table[lexer.QUOTE_BEGIN] = true;
+    table[lexer.QUOTE_END] = true;
     break :blk table;
 };
 
@@ -1733,14 +1735,15 @@ pub fn evaluateArithmetic(self: *Shell, expr: []const u8) arith.SourceError!i64 
 }
 
 pub fn executeCommandInternal(self: *Shell, command: []const u8) !u8 {
+    // Diagnostics go to stderr: `x=$(eval 'bad(')` must not capture them.
     var cmd_parser = parser.Parser.init(command, self.allocator) catch |err| {
-        try self.stdout().print("zish: parse error: {}\n", .{err});
+        try self.stderr().print("zish: parse error: {}\n", .{err});
         return 1;
     };
     defer cmd_parser.deinit();
 
     const ast_root = cmd_parser.parse() catch |err| {
-        try self.stdout().print("zish: parse error: {}\n", .{err});
+        try self.stderr().print("zish: parse error: {}\n", .{err});
         return 1;
     };
 

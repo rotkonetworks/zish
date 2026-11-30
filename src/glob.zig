@@ -202,6 +202,13 @@ fn matchGlobImpl(pattern: []const u8, text: []const u8, p_idx: usize, t_idx: usi
 
     const p_char = pattern[p_idx];
 
+    // `\c` matches c literally (POSIX). Quoted pattern text reaches here
+    // escaped this way (eval.zig patternFromWord): `[[ ax == a"*" ]]` is false.
+    if (p_char == '\\' and p_idx + 1 < pattern.len) {
+        if (pattern[p_idx + 1] != text[t_idx]) return false;
+        return matchGlobImpl(pattern, text, p_idx + 2, t_idx + 1);
+    }
+
     if (p_char == '*') {
         // try matching zero or more characters
         // first try matching zero characters

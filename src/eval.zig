@@ -90,7 +90,11 @@ fn suggestCommand(shell: *Shell, typo: []const u8) void {
 
     // print suggestion if found
     if (best_match) |match| {
-        shell.stdout().print("       did you mean: {s}?\n", .{match}) catch {};
+        // fd 2 directly: this runs in the exec-failed child, which never
+        // flushes a buffered writer before it exits.
+        var buf: [96]u8 = undefined;
+        const line = std.fmt.bufPrint(&buf, "       did you mean: {s}?\n", .{match}) catch return;
+        compat.writeAll(.stderr(), line) catch {};
     }
 }
 
@@ -393,6 +397,7 @@ fn evaluateTestBuiltinFast(shell: *Shell, node: *const ast.AstNode) !u8 {
         // through to the full path, or the operand keeps stray bytes and the
         // comparison is wrong (`[ "$x" = ok ]` was reporting not-equal).
         if (arg_node.node_type == .string or
+            std.mem.indexOfScalar(u8, arg, QB) != null or // mixed quoting: needs the walker
             std.mem.indexOf(u8, arg, "${") != null or
             std.mem.indexOf(u8, arg, "$(") != null or
             std.mem.indexOf(u8, arg, "`") != null)
@@ -950,6 +955,12 @@ pub fn evaluateCommand(shell: *Shell, node: *const ast.AstNode) !u8 {
                 needs_full_expansion = true;
                 break;
             }
+            // Mixed quoting (a"b") carries quote markers only the full path
+            // understands.
+            if (std.mem.indexOfScalar(u8, arg, QB) != null) {
+                needs_full_expansion = true;
+                break;
+            }
             // Check for features that need full expansion path:
             // - Command substitution $(...)
             // - Brace expansion {a,b}
@@ -1038,10 +1049,10 @@ pub fn evaluateCommand(shell: *Shell, node: *const ast.AstNode) !u8 {
 
             try new_cmd.appendSlice(shell.allocator, alias_value);
 
-            // append remaining arguments
+            // append remaining arguments, re-quoted: the text is lexed again
             for (cmd_children[1..]) |arg_node| {
                 try new_cmd.append(shell.allocator, ' ');
-                try new_cmd.appendSlice(shell.allocator, arg_node.value);
+                try appendWordSource(shell.allocator, &new_cmd, arg_node);
             }
 
             // recursively execute the expanded command
@@ -1114,6 +1125,14 @@ pub fn evaluateCommand(shell: *Shell, node: *const ast.AstNode) !u8 {
             // "${a[@]}" is likewise one field per array element.
             if (quotedArrayAll(arg)) |arr_name| {
                 try appendQuotedArrayFields(shell, arr_name, &expanded_args);
+                continue;
+            }
+            // "${1+$@}" and friends: a list expansion inside an operand.
+            if (quotedHasListOperand(arg)) {
+                for (fields.items) |f| shell.allocator.free(f);
+                fields.clearRetainingCapacity();
+                try expandQuotedFields(shell, arg, &fields);
+                for (fields.items) |f| try expanded_args.append(shell.allocator, try shell.allocator.dupeZ(u8, f));
                 continue;
             }
             const var_expanded_result = try shell.expandVariablesNoTildeZ(arg);
@@ -1395,10 +1414,7 @@ pub fn evaluateCommand(shell: *Shell, node: *const ast.AstNode) !u8 {
         const envp = buildEnvironment(shell) catch @as([*:null]const ?[*:0]const u8, @ptrCast(std.c.environ));
         // execvpeZ returns an error *value* (it never returns on success):
         // an ENOEXEC file is a shell script this shell must interpret itself.
-        const exec_err = compat.posix.execvpeZ(argv[0].?, argv, envp);
-        if (exec_err == error.InvalidExe) runScriptFallback(shell, argv);
-        compat.posix.exit(127);
-        unreachable;
+        execOrReport(shell, cmd_name, argv, envp);
     }
 
     // Normal context: fork/exec for external command
@@ -1421,9 +1437,7 @@ pub fn evaluateCommand(shell: *Shell, node: *const ast.AstNode) !u8 {
         // execvpeZ returns an error *value* (it never returns on success):
         // POSIX ENOEXEC means the file is a shell script, not a missing
         // command, so interpret it instead of reporting command-not-found.
-        const exec_err = compat.posix.execvpeZ(argv[0].?, argv, envp);
-        if (exec_err == error.InvalidExe) runScriptFallback(shell, argv);
-        compat.posix.exit(127);
+        execOrReport(shell, cmd_name, argv, envp);
     }
 
     // parent: also set child's pgrp (race avoidance)
@@ -1435,11 +1449,10 @@ pub fn evaluateCommand(shell: *Shell, node: *const ast.AstNode) !u8 {
 
     // SIGINT-ignore + waitpid(UNTRACED) + status decode + stopped-job
     // registration + terminal reclaim, all in one owner.
+    // No reporting here: the child already said why exec failed (see
+    // execOrReport). A 127 exit status alone does not mean "not found" — a
+    // real program may exit 127.
     const out = fg_session.reap(pid, cmd_display, null);
-    if (out.exited and out.code == 127) {
-        try shell.stdout().print("zish: {s}: command not found\n", .{cmd_name});
-        suggestCommand(shell, cmd_name);
-    }
     return out.code;
 }
 
@@ -1508,6 +1521,9 @@ fn needsExpansion(node: *const ast.AstNode) bool {
     for (node.children) |child| {
         for (child.value) |c| {
             if (c == '$' or c == '`' or c == '*' or c == '?' or c == '[' or c == '~') return true;
+            // Lexer sentinels (quoted regions, escaped $ and `) must be
+            // resolved by expansion before they reach an argv.
+            if (c == QB or c == QE or c == Shell.LIT_DOLLAR or c == Shell.LIT_BACKTICK) return true;
         }
     }
     return false;
@@ -1553,6 +1569,55 @@ fn runScriptFallback(shell: *Shell, argv: [*:null]const ?[*:0]const u8) noreturn
     script_shell.runScriptFile(script, args[1..]);
 }
 
+/// Exec `argv` in this forked child, or report why not and exit. The single
+/// owner of exec-failure reporting for external commands.
+///
+/// Reporting happens *here*, in the child, on fd 2, because the child's fds
+/// already carry the command's redirections: `nosuch 2>/dev/null` is silent,
+/// `$(nosuch)` captures nothing, and `nosuch | cat` still reports (bash
+/// semantics, verified). The parent must not infer "not found" from a 127
+/// exit status, which a real program is free to return.
+///
+/// Status follows bash: 127 when nothing was found, 126 when something was
+/// found but cannot be executed.
+fn execOrReport(
+    shell: *Shell,
+    name: []const u8,
+    argv: [*:null]const ?[*:0]const u8,
+    envp: [*:null]const ?[*:0]const u8,
+) noreturn {
+    // execvpeZ returns an error *value* (it never returns on success):
+    // POSIX ENOEXEC means an executable file that is a shell script.
+    const err = compat.posix.execvpeZ(argv[0].?, argv, envp);
+    if (err == error.InvalidExe) runScriptFallback(shell, argv);
+
+    const has_slash = std.mem.indexOfScalar(u8, name, '/') != null;
+    const reason: []const u8, const code: u8 = switch (err) {
+        error.FileNotFound, error.NotDir => if (has_slash)
+            .{ "No such file or directory", 127 }
+        else
+            .{ "command not found", 127 },
+        error.AccessDenied, error.PermissionDenied, error.IsDir => blk: {
+            // execve reports a directory as EACCES; bash names it.
+            const is_dir = if (compat.posix.statPath(argv[0].?, true)) |st|
+                (st.mode & std.posix.S.IFMT) == std.posix.S.IFDIR
+            else
+                false;
+            break :blk if (is_dir) .{ "Is a directory", 126 } else .{ "Permission denied", 126 };
+        },
+        error.FileBusy => .{ "Text file busy", 126 },
+        error.NameTooLong => .{ "File name too long", 126 },
+        else => .{ "cannot execute", 126 },
+    };
+
+    var buf: [512]u8 = undefined;
+    const msg = std.fmt.bufPrint(&buf, "zish: {s}: {s}\n", .{ name, reason }) catch "zish: cannot execute\n";
+    compat.writeAll(.stderr(), msg) catch {};
+    // Typo hints are for a person at the prompt, not for scripts or `-c`.
+    if (code == 127 and !has_slash and shell.running) suggestCommand(shell, name);
+    compat.posix.exit(code);
+}
+
 /// The fallback could not be started. Loud, and 126 rather than 127: the file
 /// was found and is executable, so "command not found" would be a lie.
 fn fallbackUnexecutable(script: []const u8) noreturn {
@@ -1585,11 +1650,7 @@ fn execSimpleCommand(shell: *Shell, node: *const ast.AstNode) void {
     const argv_store = argv_mod.fromSlices(shell.allocator, raw) catch compat.posix.exit(127);
     const argv = argv_store.view();
     const envp = buildEnvironment(shell) catch @as([*:null]const ?[*:0]const u8, @ptrCast(std.c.environ));
-    // execvpeZ returns an error *value* (it never returns on success):
-    // POSIX ENOEXEC means an executable file that is a shell script.
-    const exec_err = compat.posix.execvpeZ(argv[0].?, argv, envp);
-    if (exec_err == error.InvalidExe) runScriptFallback(shell, argv);
-    compat.posix.exit(127);
+    execOrReport(shell, cmd_name, argv, envp);
 }
 
 pub fn evaluatePipeline(shell: *Shell, node: *const ast.AstNode) !u8 {
@@ -2032,7 +2093,28 @@ fn applyHeredocInput(shell: *Shell, path: []const u8, expand: bool) !void {
     };
     defer shell.allocator.free(raw);
 
-    const exp = try shell.expandVariables(raw);
+    // In an unquoted heredoc body a backslash escapes only $ ` \ and newline
+    // (bash). Map those to the lexer's literal sentinels first, so the
+    // expander leaves `\$HOME` as `$HOME` instead of expanding it.
+    var unesc: std.ArrayList(u8) = .empty;
+    defer unesc.deinit(shell.allocator);
+    var k: usize = 0;
+    while (k < raw.len) : (k += 1) {
+        if (raw[k] == '\\' and k + 1 < raw.len) {
+            switch (raw[k + 1]) {
+                '$' => try unesc.append(shell.allocator, Shell.LIT_DOLLAR),
+                '`' => try unesc.append(shell.allocator, Shell.LIT_BACKTICK),
+                '\\' => try unesc.append(shell.allocator, '\\'),
+                '\n' => {},
+                else => {
+                    try unesc.appendSlice(shell.allocator, raw[k .. k + 2]);
+                },
+            }
+            k += 1;
+        } else try unesc.append(shell.allocator, raw[k]);
+    }
+
+    const exp = try shell.expandVariables(unesc.items);
     defer shell.allocator.free(exp);
 
     // Materialise the expanded body into a sibling temp file (avoids pipe-buffer
@@ -2802,6 +2884,10 @@ fn collectWords(shell: *Shell, values: []const *const ast.AstNode, out: *std.Arr
                 }
                 continue;
             }
+            if (quotedHasListOperand(raw)) {
+                try expandQuotedFields(shell, raw, out);
+                continue;
+            }
             const res = try shell.expandVariablesNoTildeZ(raw);
             defer res.deinit(shell.allocator);
             try out.append(shell.allocator, try shell.allocator.dupe(u8, res.slice));
@@ -2834,6 +2920,18 @@ fn expandUnquotedWordInto(shell: *Shell, raw: []const u8, out: *std.ArrayList([]
     const brace_items = if (brace_results) |br| br else &[_][]const u8{raw};
 
     for (brace_items) |item| {
+        // Quote-aware path: the word has quoted regions that must not be split
+        // or globbed — sentinel-marked ones from the lexer (`a"$x"b`), or real
+        // quotes inside a `${x+word}` operand (`${1+"$@"}`). The flat path
+        // below loses which bytes were quoted.
+        if (needsQuoteAwareFields(item)) {
+            var fb = FieldBuilder{ .shell = shell, .out = out };
+            defer fb.cur.deinit(shell.allocator);
+            try walkWord(&fb, item, false, false);
+            try fb.finish();
+            continue;
+        }
+
         // Step 2: Variable expansion (includes command substitution and tilde;
         // no-op fast path inside when the item has nothing to expand)
         const var_expanded_result = try shell.expandVariablesZ(item);
@@ -2849,6 +2947,368 @@ fn expandUnquotedWordInto(shell: *Shell, raw: []const u8, out: *std.ArrayList([]
             }
         } else {
             try appendGlobbedField(shell, var_expanded, out);
+        }
+    }
+}
+
+// ============ quote-aware field expansion ============
+//
+// POSIX splits and globs only the *unquoted* results of expansions; quoted
+// text and quoted expansion results stay inside the current field. The flat
+// path (expandVariablesZ, then split the whole string) cannot honour that
+// once a word mixes quoted and unquoted parts, so such words come here.
+//
+// Two encodings of "quoted" reach the walker:
+//   * lexer text: quotes already stripped, double-quoted regions bracketed by
+//     QUOTE_BEGIN/QUOTE_END, backslashes already processed (raw = false);
+//   * the operand of `${name<op>word}`, which the lexer copies verbatim, so
+//     real ' " and \ are syntax there (raw = true).
+
+const QB = @import("lexer.zig").QUOTE_BEGIN;
+const QE = @import("lexer.zig").QUOTE_END;
+
+/// A double-quoted word whose `${x<op>word}` operand may expand to a list
+/// ("${1+$@}", "${a[@]:+${a[@]}}") — the exact-"$@" fast paths miss these.
+fn quotedHasListOperand(raw: []const u8) bool {
+    return std.mem.indexOf(u8, raw, "${") != null and std.mem.indexOfScalar(u8, raw, '@') != null and
+        !isQuotedAtParam(raw) and quotedArrayAll(raw) == null;
+}
+
+/// Fields of a whole double-quoted word, via the quote-aware walker.
+fn expandQuotedFields(shell: *Shell, raw: []const u8, out: *std.ArrayList([]const u8)) !void {
+    var fb = FieldBuilder{ .shell = shell, .out = out };
+    defer fb.cur.deinit(shell.allocator);
+    fb.has = true; // a quoted word is a field even when empty
+    try walkWord(&fb, raw, true, false);
+    try fb.finish();
+}
+
+fn needsQuoteAwareFields(item: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, item, QB) != null) return true;
+    // `${...}` whose operand carries real quotes or a backslash.
+    var i: usize = 0;
+    while (std.mem.indexOfPos(u8, item, i, "${")) |at| {
+        const end = expansionEnd(item, at);
+        const body = item[at + 2 .. @max(at + 2, end -| 1)];
+        if (std.mem.indexOfAny(u8, body, "\"'\\") != null) return true;
+        i = @max(end, at + 2);
+    }
+    return false;
+}
+
+/// Index just past the expansion that starts with '$' (or '`') at `at`.
+/// Balanced over nested ${...}, $(...), quotes and backslashes.
+fn expansionEnd(text: []const u8, at: usize) usize {
+    if (text[at] == '`') {
+        var j = at + 1;
+        while (j < text.len) : (j += 1) {
+            if (text[j] == '\\') {
+                j += 1;
+            } else if (text[j] == '`') return j + 1;
+        }
+        return text.len;
+    }
+    if (at + 1 >= text.len) return at + 1;
+    const open = text[at + 1];
+    if (open == '{' or open == '(') {
+        const close: u8 = if (open == '{') '}' else ')';
+        var depth: usize = 1;
+        var j = at + 2;
+        while (j < text.len) : (j += 1) {
+            switch (text[j]) {
+                '\\' => j += 1,
+                '\'' => {
+                    // single quotes are literal-to-the-next-quote in both forms
+                    if (std.mem.indexOfScalarPos(u8, text, j + 1, '\'')) |q| j = q;
+                },
+                '"' => {
+                    var k = j + 1;
+                    while (k < text.len and text[k] != '"') : (k += 1) {
+                        if (text[k] == '\\') k += 1;
+                    }
+                    j = @min(k, text.len - 1);
+                },
+                '`' => j = expansionEnd(text, j) - 1,
+                else => |ch| {
+                    if (ch == open) depth += 1;
+                    if (ch == close) {
+                        depth -= 1;
+                        if (depth == 0) return j + 1;
+                    }
+                },
+            }
+        }
+        return text.len;
+    }
+    if (std.ascii.isAlphabetic(open) or open == '_') {
+        var j = at + 1;
+        while (j < text.len and (std.ascii.isAlphanumeric(text[j]) or text[j] == '_')) j += 1;
+        return j;
+    }
+    if (std.mem.indexOfScalar(u8, "@*#?$!-0123456789", open) != null) return at + 2;
+    return at + 1; // a lone '$' is literal
+}
+
+const FieldBuilder = struct {
+    shell: *Shell,
+    out: *std.ArrayList([]const u8),
+    cur: std.ArrayList(u8) = .empty,
+    /// The current field exists even if empty (`""`, or a quoted empty $x).
+    has: bool = false,
+    unquoted_glob: bool = false,
+    quoted_glob: bool = false,
+
+    fn lit(self: *FieldBuilder, bytes: []const u8, quoted: bool) !void {
+        try self.cur.appendSlice(self.shell.allocator, bytes);
+        self.has = true;
+        if (glob.hasGlobChars(bytes)) {
+            if (quoted) self.quoted_glob = true else self.unquoted_glob = true;
+        }
+    }
+
+    /// An unquoted expansion result: IFS characters end the current field.
+    fn split(self: *FieldBuilder, value: []const u8) !void {
+        const delims = ifsDelimiters(self.shell);
+        var i: usize = 0;
+        while (i < value.len) {
+            if (std.mem.indexOfScalar(u8, delims, value[i]) != null) {
+                try self.finish();
+                i += 1;
+                continue;
+            }
+            const start = i;
+            while (i < value.len and std.mem.indexOfScalar(u8, delims, value[i]) == null) i += 1;
+            try self.lit(value[start..i], false);
+        }
+    }
+
+    /// End the current field between elements of "$@" / "${a[@]}", which
+    /// stand as fields even when empty.
+    fn breakField(self: *FieldBuilder) !void {
+        self.has = true;
+        try self.finish();
+    }
+
+    fn finish(self: *FieldBuilder) !void {
+        if (!self.has) return;
+        // A quoted glob character would be matched as a pattern by the glob
+        // engine, which has no quoting; refusing to glob the field is the
+        // safe side (`"*"$x` must never list the directory).
+        if (self.unquoted_glob and !self.quoted_glob and !self.shell.opt_noglob) {
+            try appendGlobbedField(self.shell, self.cur.items, self.out);
+        } else {
+            try self.out.append(self.shell.allocator, try self.shell.allocator.dupe(u8, self.cur.items));
+        }
+        self.cur.clearRetainingCapacity();
+        self.has = false;
+        self.unquoted_glob = false;
+        self.quoted_glob = false;
+    }
+};
+
+/// Emit "$@" / "${a[@]}"-style multi-field values: the first joins the
+/// current field, each later one starts a new field.
+fn emitQuotedList(fb: *FieldBuilder, exp: []const u8) !bool {
+    if (isQuotedAtParam(exp)) {
+        const count = positionalCount(fb.shell);
+        var k: usize = 1;
+        while (k <= count) : (k += 1) {
+            if (k > 1) try fb.breakField();
+            var nb: [16]u8 = undefined;
+            const ns = std.fmt.bufPrint(&nb, "{d}", .{k}) catch break;
+            try fb.lit(fb.shell.variables.get(ns) orelse "", true);
+        }
+        return true;
+    }
+    if (quotedArrayAll(exp)) |name| {
+        const len = fb.shell.getArrayLen(name) orelse 0;
+        var k: usize = 0;
+        while (k < len) : (k += 1) {
+            if (k > 0) try fb.breakField();
+            try fb.lit(fb.shell.getArrayElement(name, k) orelse "", true);
+        }
+        return true;
+    }
+    return false;
+}
+
+/// True when a quoted region is only "$@" / "${a[@]}" with nothing to expand
+/// to: such a region yields no field at all, unlike `""` or `"a$@b"`.
+fn quotedListIsEmpty(shell: *Shell, inner: []const u8) bool {
+    if (isQuotedAtParam(inner)) return positionalCount(shell) == 0;
+    if (quotedArrayAll(inner)) |name| return (shell.getArrayLen(name) orelse 0) == 0;
+    return false;
+}
+
+fn expandOne(fb: *FieldBuilder, exp: []const u8, quoted: bool) anyerror!void {
+    if (quoted and try emitQuotedList(fb, exp)) return;
+    if (exp.len > 2 and exp[1] == '{') {
+        if (try paramWithOperand(fb, exp[2 .. exp.len - 1], quoted)) return;
+    }
+    const res = try fb.shell.expandVariablesNoTildeZ(exp);
+    defer res.deinit(fb.shell.allocator);
+    if (quoted) try fb.lit(res.slice, true) else try fb.split(res.slice);
+}
+
+/// `${name-word}`, `${name:-word}`, `${name+word}`, `${name:+word}`: the
+/// operand is itself a word, expanded with its own quoting into the current
+/// fields. Returns false for anything else, which takes the flat path.
+fn paramWithOperand(fb: *FieldBuilder, body: []const u8, quoted: bool) anyerror!bool {
+    if (body.len == 0 or body[0] == '#' or body[0] == '!') return false;
+    var i: usize = 0;
+    if (std.ascii.isAlphabetic(body[0]) or body[0] == '_') {
+        while (i < body.len and (std.ascii.isAlphanumeric(body[i]) or body[i] == '_')) i += 1;
+        if (i < body.len and body[i] == '[') {
+            const close = std.mem.indexOfScalarPos(u8, body, i, ']') orelse return false;
+            i = close + 1;
+        }
+    } else if (std.ascii.isDigit(body[0])) {
+        while (i < body.len and std.ascii.isDigit(body[i])) i += 1;
+    } else if (std.mem.indexOfScalar(u8, "@*#?$!-", body[0]) != null) {
+        i = 1;
+    } else return false;
+    const name = body[0..i];
+    var colon = false;
+    if (i < body.len and body[i] == ':') {
+        colon = true;
+        i += 1;
+    }
+    if (i >= body.len or (body[i] != '-' and body[i] != '+')) return false;
+    const op = body[i];
+    const word = body[i + 1 ..];
+
+    var tbuf: std.ArrayList(u8) = .empty;
+    defer tbuf.deinit(fb.shell.allocator);
+    const present = blk: {
+        // `${a[@]+...}` / `${a[*]+...}`: set when the array has elements.
+        if (std.mem.endsWith(u8, name, "[@]") or std.mem.endsWith(u8, name, "[*]")) {
+            const base = name[0 .. name.len - 3];
+            if (fb.shell.getArrayLen(base)) |n| break :blk n > 0;
+        }
+        // Otherwise ask the existing expander, so set / null semantics
+        // (specials, positionals, nounset) keep one owner.
+        try tbuf.print(fb.shell.allocator, "${{{s}{s}+x}}", .{ name, if (colon) ":" else "" });
+        const probe = try fb.shell.expandVariablesNoTildeZ(tbuf.items);
+        defer probe.deinit(fb.shell.allocator);
+        tbuf.clearRetainingCapacity();
+        break :blk std.mem.eql(u8, probe.slice, "x");
+    };
+
+    const use_word = if (op == '+') present else !present;
+    if (use_word) {
+        try walkWord(fb, word, quoted, true);
+    } else if (op == '-') {
+        tbuf.clearRetainingCapacity();
+        try tbuf.print(fb.shell.allocator, "${{{s}}}", .{name});
+        try expandOne(fb, tbuf.items, quoted);
+    }
+    return true;
+}
+
+/// Undo double-quote backslash escapes in a raw "..." body (only \$ \` \"
+/// \\ and \newline are escapes there), leaving nested expansions verbatim.
+fn unescapeDq(alloc: std.mem.Allocator, inner: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var i: usize = 0;
+    while (i < inner.len) {
+        const c = inner[i];
+        if (c == '\\' and i + 1 < inner.len) {
+            switch (inner[i + 1]) {
+                '$' => try out.append(alloc, Shell.LIT_DOLLAR),
+                '`' => try out.append(alloc, Shell.LIT_BACKTICK),
+                '"', '\\' => try out.append(alloc, inner[i + 1]),
+                '\n' => {},
+                else => try out.appendSlice(alloc, inner[i .. i + 2]),
+            }
+            i += 2;
+        } else if (c == '$' or c == '`') {
+            const end = expansionEnd(inner, i);
+            try out.appendSlice(alloc, inner[i..end]);
+            i = end;
+        } else {
+            try out.append(alloc, c);
+            i += 1;
+        }
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn walkWord(fb: *FieldBuilder, text: []const u8, quoted: bool, raw: bool) anyerror!void {
+    var i: usize = 0;
+    // Leading tilde prefix of an unquoted word (lexer text only).
+    if (!quoted and !raw and text.len > 0 and text[0] == '~') {
+        var j: usize = 1;
+        while (j < text.len and text[j] != '/' and text[j] != QB and text[j] != '$') j += 1;
+        // A tilde-prefix runs to the first unquoted '/'; one with quoted or
+        // expanded characters in it (~"/x", ~$u) is not expanded (bash).
+        if (j == text.len or text[j] == '/') {
+            const res = try fb.shell.expandVariablesZ(text[0..j]);
+            defer res.deinit(fb.shell.allocator);
+            try fb.lit(res.slice, true);
+            i = j;
+        }
+    }
+    while (i < text.len) {
+        const c = text[i];
+        if (c == QB) {
+            const end = std.mem.indexOfScalarPos(u8, text, i + 1, QE) orelse text.len;
+            const inner = text[i + 1 .. end];
+            if (!quotedListIsEmpty(fb.shell, inner)) {
+                fb.has = true;
+                try walkWord(fb, inner, true, false);
+            }
+            i = @min(end + 1, text.len);
+        } else if (c == QE) {
+            i += 1;
+        } else if (raw and !quoted and c == '\'') {
+            const end = std.mem.indexOfScalarPos(u8, text, i + 1, '\'') orelse text.len;
+            try fb.lit(text[i + 1 .. end], true);
+            i = @min(end + 1, text.len);
+        } else if (raw and !quoted and c == '"') {
+            var k = i + 1;
+            while (k < text.len and text[k] != '"') {
+                if (text[k] == '\\') {
+                    k += 2;
+                } else if (text[k] == '$' or text[k] == '`') {
+                    k = expansionEnd(text, k);
+                } else k += 1;
+            }
+            const end = @min(k, text.len);
+            const inner = try unescapeDq(fb.shell.allocator, text[i + 1 .. end]);
+            defer fb.shell.allocator.free(inner);
+            if (!quotedListIsEmpty(fb.shell, inner)) {
+                fb.has = true;
+                try walkWord(fb, inner, true, false);
+            }
+            i = @min(end + 1, text.len);
+        } else if (raw and !quoted and c == '\\' and i + 1 < text.len) {
+            try fb.lit(text[i + 1 .. i + 2], true);
+            i += 2;
+        } else if (c == '$' or c == '`') {
+            const end = expansionEnd(text, i);
+            if (end == i + 1 and c == '$') {
+                try fb.lit("$", quoted);
+            } else {
+                try expandOne(fb, text[i..end], quoted);
+            }
+            i = end;
+        } else if (c == Shell.LIT_DOLLAR) {
+            try fb.lit("$", true);
+            i += 1;
+        } else if (c == Shell.LIT_BACKTICK) {
+            try fb.lit("`", true);
+            i += 1;
+        } else {
+            const start = i;
+            while (i < text.len) : (i += 1) {
+                const d = text[i];
+                if (d == QB or d == QE or d == '$' or d == '`' or d == Shell.LIT_DOLLAR or d == Shell.LIT_BACKTICK) break;
+                if (raw and !quoted and (d == '\'' or d == '"' or d == '\\')) break;
+            }
+            // Unquoted literal blanks in a `${x-word}` operand separate
+            // fields, as the operand's expansion is itself split.
+            if (raw and !quoted) try fb.split(text[start..i]) else try fb.lit(text[start..i], quoted);
         }
     }
 }
@@ -3230,8 +3690,8 @@ pub fn evaluateCase(shell: *Shell, node: *const ast.AstNode) !u8 {
         // '|'-joined string) so a literal '|' inside a quoted/word token is
         // never mistaken for the Pipe token that separates real alternatives.
         for (case_item.children[1..]) |branch| {
-            // expand variables in the pattern branch
-            const expanded_pattern = try shell.expandVariables(branch.value);
+            // the branch as a pattern: quoted parts match literally
+            const expanded_pattern = try patternFromWord(shell, branch);
             defer shell.allocator.free(expanded_pattern);
 
             // check if pattern matches
@@ -3311,8 +3771,49 @@ fn evaluateTestPrimaryNode(shell: *Shell, operands: []const *const ast.AstNode) 
     return if (negate) !result else result;
 }
 
-fn testRhsIsQuoted(node: *const ast.AstNode) bool {
-    return node.node_type == .double_quoted or node.node_type == .string;
+/// A word as a glob pattern for `case` and `[[ == ]]`: unquoted text and
+/// unquoted expansion results keep their pattern characters, quoted text
+/// (whole-word quotes, or the lexer's quoted regions in a mixed word) is
+/// escaped so it matches literally. Caller frees.
+fn patternFromWord(shell: *Shell, node: *const ast.AstNode) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(shell.allocator);
+    const v = node.value;
+    switch (node.node_type) {
+        .string => try appendGlobEscaped(shell.allocator, &out, v),
+        .double_quoted => {
+            const r = try shell.expandVariablesNoTildeZ(v);
+            defer r.deinit(shell.allocator);
+            try appendGlobEscaped(shell.allocator, &out, r.slice);
+        },
+        else => {
+            var i: usize = 0;
+            while (i < v.len) {
+                if (v[i] == QB) {
+                    const end = std.mem.indexOfScalarPos(u8, v, i + 1, QE) orelse v.len;
+                    const r = try shell.expandVariablesNoTildeZ(v[i + 1 .. end]);
+                    defer r.deinit(shell.allocator);
+                    try appendGlobEscaped(shell.allocator, &out, r.slice);
+                    i = @min(end + 1, v.len);
+                    continue;
+                }
+                const start = i;
+                while (i < v.len and v[i] != QB) i += 1;
+                const seg = v[start..i];
+                const r = if (start == 0) try shell.expandVariablesZ(seg) else try shell.expandVariablesNoTildeZ(seg);
+                defer r.deinit(shell.allocator);
+                try out.appendSlice(shell.allocator, r.slice);
+            }
+        },
+    }
+    return out.toOwnedSlice(shell.allocator);
+}
+
+fn appendGlobEscaped(alloc: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) !void {
+    for (text) |c| {
+        if (c == '*' or c == '?' or c == '[' or c == ']' or c == '\\') try out.append(alloc, '\\');
+        try out.append(alloc, c);
+    }
 }
 
 fn evaluateTestPrimary(shell: *Shell, args: []const []const u8, op_nodes: []const *const ast.AstNode) !bool {
@@ -3325,14 +3826,11 @@ fn evaluateTestPrimary(shell: *Shell, args: []const []const u8, op_nodes: []cons
         const left = args[0];
         const op = args[1];
         const right = args[2];
-        const rhs_literal = testRhsIsQuoted(op_nodes[2]);
-
-        if (std.mem.eql(u8, op, "==") or std.mem.eql(u8, op, "=")) {
-            if (rhs_literal) return std.mem.eql(u8, left, right);
-            return glob.matchGlob(right, left);
-        } else if (std.mem.eql(u8, op, "!=")) {
-            if (rhs_literal) return !std.mem.eql(u8, left, right);
-            return !glob.matchGlob(right, left);
+        if (std.mem.eql(u8, op, "==") or std.mem.eql(u8, op, "=") or std.mem.eql(u8, op, "!=")) {
+            const pat = try patternFromWord(shell, op_nodes[2]);
+            defer shell.allocator.free(pat);
+            const m = glob.matchGlob(pat, left);
+            return if (op[0] == '!') !m else m;
         } else if (std.mem.eql(u8, op, "=~")) {
             return matchRegex(right, left);
         } else if (std.mem.eql(u8, op, "<")) {
@@ -3650,12 +4148,68 @@ pub fn evaluateFunctionDef(shell: *Shell, node: *const ast.AstNode) !u8 {
     return 0;
 }
 
+/// Turn a word node back into shell source that lexes to the same word:
+/// single- and double-quoted nodes get their quotes back, and the lexer's
+/// sentinels (quoted regions, escaped $ and `) become quoting again. Raw
+/// sentinel bytes must never be lexed a second time (they are control bytes
+/// the lexer rejects), and dropping them would lose the quoting.
+fn appendWordSource(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), node: *const ast.AstNode) !void {
+    const v = node.value;
+    switch (node.node_type) {
+        .string => {
+            try buf.append(allocator, '\'');
+            for (v) |c| {
+                if (c == '\'') try buf.appendSlice(allocator, "'\\''") else try buf.append(allocator, c);
+            }
+            try buf.append(allocator, '\'');
+        },
+        .double_quoted => {
+            try buf.append(allocator, '"');
+            try appendDqBody(allocator, buf, v);
+            try buf.append(allocator, '"');
+        },
+        else => {
+            var i: usize = 0;
+            while (i < v.len) {
+                const c = v[i];
+                if (c == QB) {
+                    const end = std.mem.indexOfScalarPos(u8, v, i + 1, QE) orelse v.len;
+                    try buf.append(allocator, '"');
+                    try appendDqBody(allocator, buf, v[i + 1 .. end]);
+                    try buf.append(allocator, '"');
+                    i = @min(end + 1, v.len);
+                    continue;
+                }
+                switch (c) {
+                    Shell.LIT_DOLLAR => try buf.appendSlice(allocator, "\\$"),
+                    Shell.LIT_BACKTICK => try buf.appendSlice(allocator, "\\`"),
+                    QE => {},
+                    else => try buf.append(allocator, c),
+                }
+                i += 1;
+            }
+        },
+    }
+}
+
+/// The body of a double-quoted region as source: `"` and `\` escaped, the
+/// escaped-literal sentinels as `\$` / `\``, expansions left as written.
+fn appendDqBody(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), body: []const u8) !void {
+    for (body) |c| switch (c) {
+        '"' => try buf.appendSlice(allocator, "\\\""),
+        '\\' => try buf.appendSlice(allocator, "\\\\"),
+        Shell.LIT_DOLLAR => try buf.appendSlice(allocator, "\\$"),
+        Shell.LIT_BACKTICK => try buf.appendSlice(allocator, "\\`"),
+        else => try buf.append(allocator, c),
+    };
+}
+
 fn serializeAst(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), node: *const ast.AstNode) !void {
     switch (node.node_type) {
         .command => {
             for (node.children, 0..) |child, i| {
                 if (i > 0) try buf.append(allocator, ' ');
-                try buf.appendSlice(allocator, child.value);
+                try appendWordSource(allocator, buf, child);
             }
         },
         .list => {

@@ -177,7 +177,28 @@ pub fn main(init: std.process.Init) void {
     }
 
     // determine if interactive mode
-    const is_interactive = res.value("c") == null and res.positionals.len == 0;
+    const command_mode = res.isSet("c");
+    if (command_mode and res.positionals.len == 0) {
+        compat.writeAll(.stderr(), "zish: -c: option requires an argument\n") catch {};
+        std.process.exit(2);
+    }
+    // Fail closed on a misplaced sandbox flag. With a boolean -c, options
+    // after the command string are operands ($0, $1, ...), as in bash. Before
+    // this, `zish -c CMD --profile readonly` was sandboxed; silently running it
+    // unsandboxed now would be the worst way to change the meaning.
+    // Only the operand right after the command string: that is where the old
+    // parser kept reading options. Later operands are ordinary arguments
+    // (`zish -c '"$@"' _ aws --profile prod` must pass through).
+    if (command_mode and res.positionals.len > 1) {
+        const p = res.positionals[1];
+        if (std.mem.startsWith(u8, p, "--profile") or std.mem.startsWith(u8, p, "--allow-write")) {
+            var eb: [160]u8 = undefined;
+            const m = std.fmt.bufPrint(&eb, "zish: {s} after the -c command would be an operand, not an option; put it before -c\n", .{p}) catch "zish: sandbox flag after the -c command\n";
+            compat.writeAll(.stderr(), m) catch {};
+            std.process.exit(2);
+        }
+    }
+    const is_interactive = !command_mode and res.positionals.len == 0;
     const load_config = is_interactive or res.isSet("login");
 
     // initialize shell (load config for interactive or login mode)
@@ -203,10 +224,13 @@ pub fn main(init: std.process.Init) void {
             };
     }
 
-    if (res.value("c")) |command| {
-        // $0 is the first operand when there is one, $1.. are the rest.
-        const name: ?[]const u8 = if (res.positionals.len > 0) res.positionals[0] else null;
-        const args: []const []const u8 = if (res.positionals.len > 0) res.positionals[1..] else &.{};
+    if (command_mode) {
+        // The first operand is the command; $0 is the next one when present,
+        // $1.. are the rest.
+        const command = res.positionals[0];
+        const rest = res.positionals[1..];
+        const name: ?[]const u8 = if (rest.len > 0) rest[0] else null;
+        const args: []const []const u8 = if (rest.len > 0) rest[1..] else &.{};
         shell_instance.setPositionals(name, args);
         const exit_code = shell_instance.executeCommand(command) catch |err| {
             // Already reported, with the expression named (arith.report).
@@ -237,7 +261,11 @@ const params = [_]cli.Flag{
     .{ .long = "json", .help = "Machine-readable output (with --version)." },
     .{ .short = 'l', .long = "login", .help = "Start as a login shell." },
     .{ .short = 'd', .long = "debug-log-file", .help = "File to write debug info to.", .takes_value = true, .value_name = "FILE" },
-    .{ .short = 'c', .help = "Command to execute.", .takes_value = true, .value_name = "CMD" },
+    // Boolean, as POSIX and bash define it: `-c` switches on command mode and
+    // the command string is the first *operand*, so options may follow it.
+    // `bash -c -l 'cmd'` is how Claude Code (and others) invoke a shell; a
+    // value-taking `-c` would run `-l` as the command.
+    .{ .short = 'c', .help = "Run the first operand as a command string (next operand is $0)." },
     .{ .long = "profile", .help = "Restrict what commands may touch: none|readonly|workdir.", .takes_value = true, .value_name = "NAME" },
     .{ .long = "allow-write", .help = "Extra writable paths for --profile, ':'-separated.", .takes_value = true, .value_name = "PATHS" },
 };

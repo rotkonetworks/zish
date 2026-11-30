@@ -11,6 +11,14 @@ const types = @import("types.zig");
 pub const LIT_DOLLAR: u8 = 0x01;
 pub const LIT_BACKTICK: u8 = 0x02;
 
+// Sentinel bytes bracketing a double-quoted region inside a *mixed* word
+// (`a"$x"b`, `$y"$x"`, `"*"$z`). Once the quotes are stripped, nothing else
+// records which bytes were quoted, and field splitting and globbing must apply
+// only outside them. The field builder (eval.zig, walkWord) honours them;
+// every other expansion consumer drops them (expand.zig).
+pub const QUOTE_BEGIN: u8 = 0x03;
+pub const QUOTE_END: u8 = 0x04;
+
 pub const TokenType = enum {
     Word,
     String,              // quoted string content (for highlighting)
@@ -114,8 +122,17 @@ pub const Lexer = struct {
     token_line: u32,
     token_col: u32,
 
-    // double-buffering for token values (prevents overwrite when peeking)
-    buf: [2][types.MAX_TOKEN_LENGTH]u8,
+    // double-buffering for token values (prevents overwrite when peeking).
+    // Heap-allocated and sized from the input (see init), so a token can
+    // never outgrow it: the old fixed 1 KiB buffers silently truncated any
+    // longer quoted word and the command still ran with the cut-down text.
+    buf: [2][]u8,
+    allocator: std.mem.Allocator,
+    overflow: bool = false,
+    // Buffer offset where the current $'...' body starts.
+    dsq_mark: usize = 0,
+    // Brace-expansion depth of the word around the current ${...}.
+    outer_brace_depth: u32 = 0,
     buf_len: usize,
     buf_idx: u1,  // alternates between 0 and 1
     use_buf: bool,  // true if we're building into buffer
@@ -126,9 +143,17 @@ pub const Lexer = struct {
 
     const Self = @This();
 
-    pub fn init(input: []const u8) !Self {
+    pub fn init(input: []const u8, allocator: std.mem.Allocator) !Self {
         try types.validateShellSafe(input);
+        // A buffered token is built from input bytes; the lexer adds at most
+        // two bytes per input byte (quote sentinels, `$x` -> `${x}`), so this
+        // bound cannot be exceeded. bufAppend still fails closed if it were.
+        const cap = input.len * 2 + 64;
+        const b0 = try allocator.alloc(u8, cap);
+        errdefer allocator.free(b0);
+        const b1 = try allocator.alloc(u8, cap);
         return Self{
+            .allocator = allocator,
             .input = input,
             .pos = 0,
             .line = 1,
@@ -137,13 +162,18 @@ pub const Lexer = struct {
             .token_start = 0,
             .token_line = 1,
             .token_col = 1,
-            .buf = undefined,
+            .buf = .{ b0, b1 },
             .buf_len = 0,
             .buf_idx = 0,
             .use_buf = false,
             .paren_depth = 0,
             .brace_depth = 0,
         };
+    }
+
+    pub fn deinit(self: *Self) void {
+        self.allocator.free(self.buf[0]);
+        self.allocator.free(self.buf[1]);
     }
 
     fn peek(self: *Self) ?u8 {
@@ -169,9 +199,11 @@ pub const Lexer = struct {
     }
 
     fn bufAppend(self: *Self, c: u8) void {
-        if (self.buf_len < types.MAX_TOKEN_LENGTH) {
+        if (self.buf_len < self.buf[self.buf_idx].len) {
             self.buf[self.buf_idx][self.buf_len] = c;
             self.buf_len += 1;
+        } else {
+            self.overflow = true; // reported by nextToken; never truncate silently
         }
     }
 
@@ -218,6 +250,28 @@ pub const Lexer = struct {
             .line = self.token_line,
             .column = self.token_col,
         };
+    }
+
+    /// A word that ended on a closing quote. Wholly quoted ('...' or "...")
+    /// keeps its quoted token type with the sentinels removed; a mixed word
+    /// (a"b", $x"y") becomes a Word that keeps them, so expansion can tell
+    /// which bytes were quoted.
+    fn finishQuoted(self: *Self, ty: TokenType) Token {
+        std.debug.assert(self.use_buf);
+        const b = self.buf[self.buf_idx][0..self.buf_len];
+        const pure = b.len >= 2 and b[0] == QUOTE_BEGIN and b[b.len - 1] == QUOTE_END and
+            std.mem.count(u8, b, &.{QUOTE_BEGIN}) == 1;
+        if (!pure) return self.makeToken(.Word);
+        // Drop the brackets in place.
+        std.mem.copyForwards(u8, b[0 .. b.len - 2], b[1 .. b.len - 1]);
+        self.buf_len -= 2;
+        if (ty == .String) {
+            // A single-quoted token is used verbatim, never expanded.
+            for (self.buf[self.buf_idx][0..self.buf_len]) |*ch| {
+                if (ch.* == LIT_DOLLAR) ch.* = '$' else if (ch.* == LIT_BACKTICK) ch.* = '`';
+            }
+        }
+        return self.makeToken(ty);
     }
 
     // Build a static-lifetime "n<op>" string (e.g. "3>>", "1>&") for fd redirects.
@@ -387,6 +441,12 @@ pub const Lexer = struct {
     }
 
     pub fn nextToken(self: *Self) !Token {
+        const tok = try self.scanToken();
+        if (self.overflow) return error.TokenTooLong;
+        return tok;
+    }
+
+    fn scanToken(self: *Self) !Token {
         while (true) {
             const c = self.peek();
 
@@ -417,6 +477,7 @@ pub const Lexer = struct {
                             self.token_start = self.pos; // start AFTER quote
                             self.buf_len = 0;
                             self.use_buf = true;
+                            self.bufAppend(QUOTE_BEGIN);
                             self.state = .sq;
                         },
                         '"' => {
@@ -424,6 +485,7 @@ pub const Lexer = struct {
                             self.token_start = self.pos; // start AFTER quote
                             self.buf_len = 0;
                             self.use_buf = true;
+                            self.bufAppend(QUOTE_BEGIN);
                             self.state = .dq;
                         },
                         '`' => {
@@ -700,9 +762,14 @@ pub const Lexer = struct {
                             }
                             continue;
                         } else {
-                            // Unmatched }, end word
-                            self.state = .normal;
-                            return self.makeToken(.Word);
+                            // Unmatched '}' inside a word is literal (bash: `a}`,
+                            // `$x}`). The group-closing `}` is a separate word and
+                            // never reaches this state. Ending the word here made
+                            // the stray `}` a RightBrace that swallowed the rest
+                            // of the line.
+                            if (self.use_buf) self.bufAppend(ch);
+                            _ = self.advance();
+                            continue;
                         }
                     }
 
@@ -758,11 +825,13 @@ pub const Lexer = struct {
                         // quotes continue the word
                         '\'' => {
                             self.switchToBuf();
+                            self.bufAppend(QUOTE_BEGIN);
                             self.state = .sq;
                             _ = self.advance();
                         },
                         '"' => {
                             self.switchToBuf();
+                            self.bufAppend(QUOTE_BEGIN);
                             self.state = .dq;
                             _ = self.advance();
                         },
@@ -796,17 +865,24 @@ pub const Lexer = struct {
                     const ch = c.?;
                     if (ch == '\'') {
                         _ = self.advance();
+                        self.bufAppend(QUOTE_END);
                         // check if word continues
                         if (self.peek()) |next| {
-                            if (!isOperator(next)) {
+                            if (continuesWordAfterQuote(next)) {
                                 self.state = .word;
                                 continue;
                             }
                         }
                         self.state = .normal;
-                        return self.makeToken(.String);
+                        return self.finishQuoted(.String);
                     }
-                    if (self.use_buf) self.bufAppend(ch);
+                    // Single-quoted '$' and '`' are literal, also when the
+                    // quoted part is only one piece of a word.
+                    switch (ch) {
+                        '$' => self.bufAppend(LIT_DOLLAR),
+                        '`' => self.bufAppend(LIT_BACKTICK),
+                        else => self.bufAppend(ch),
+                    }
                     _ = self.advance();
                 },
 
@@ -817,15 +893,16 @@ pub const Lexer = struct {
                     switch (ch) {
                         '"' => {
                             _ = self.advance();
+                            self.bufAppend(QUOTE_END);
                             // check if word continues
                             if (self.peek()) |next| {
-                                if (!isOperator(next)) {
+                                if (continuesWordAfterQuote(next)) {
                                     self.state = .word;
                                     continue;
                                 }
                             }
                             self.state = .normal;
-                            return self.makeToken(.DoubleQuotedString);
+                            return self.finishQuoted(.DoubleQuotedString);
                         },
                         '\\' => {
                             self.state = .dq_esc;
@@ -874,6 +951,9 @@ pub const Lexer = struct {
                     switch (ch) {
                         '{' => {
                             self.bufAppend('{');
+                            // ${...} counts its own braces; keep the enclosing
+                            // brace-expansion depth ({${x},c}, {"${x}",c}) to restore.
+                            self.outer_brace_depth = self.brace_depth;
                             self.brace_depth = 1;
                             self.state = .dq_dollar_brace;
                             _ = self.advance();
@@ -918,7 +998,10 @@ pub const Lexer = struct {
                     if (ch == '{') self.brace_depth += 1;
                     if (ch == '}') {
                         self.brace_depth -= 1;
-                        if (self.brace_depth == 0) self.state = .dq;
+                        if (self.brace_depth == 0) {
+                            self.brace_depth = self.outer_brace_depth;
+                            self.state = .dq;
+                        }
                     }
                     _ = self.advance();
                 },
@@ -954,11 +1037,16 @@ pub const Lexer = struct {
                             } else if (self.buf_len > 0 and self.buf[self.buf_idx][self.buf_len - 1] == '$') {
                                 self.buf_len -= 1;
                             }
+                            self.bufAppend(QUOTE_BEGIN);
+                            self.dsq_mark = self.buf_len;
                             self.state = .dollar_sq;
                             _ = self.advance();
                         },
                         '{' => {
                             self.bufAppend('{');
+                            // ${...} counts its own braces; keep the enclosing
+                            // brace-expansion depth ({${x},c}, {"${x}",c}) to restore.
+                            self.outer_brace_depth = self.brace_depth;
                             self.brace_depth = 1;
                             self.state = .dollar_brace;
                             _ = self.advance();
@@ -990,7 +1078,7 @@ pub const Lexer = struct {
                             // reaches the word state — else `a=($x)` ended early as
                             // the literal word "a=($x".
                             if (self.peek()) |next| {
-                                if (!isOperator(next) or self.paren_depth > 0) {
+                                if (continuesWordAfterQuote(next) or self.paren_depth > 0) {
                                     self.state = .word;
                                     continue;
                                 }
@@ -1002,7 +1090,7 @@ pub const Lexer = struct {
                             self.bufAppend(ch);
                             _ = self.advance();
                             if (self.peek()) |next| {
-                                if (!isOperator(next) or self.paren_depth > 0) {
+                                if (continuesWordAfterQuote(next) or self.paren_depth > 0) {
                                     self.state = .word;
                                     continue;
                                 }
@@ -1030,11 +1118,12 @@ pub const Lexer = struct {
                     if (ch == '}') {
                         self.brace_depth -= 1;
                         if (self.brace_depth == 0) {
+                            self.brace_depth = self.outer_brace_depth;
                             _ = self.advance();
                             // Inside an array assignment keep collecting so ')'
                             // reaches the word state (a=(${HOME}) must not end early).
                             if (self.peek()) |next| {
-                                if (!isOperator(next) or self.paren_depth > 0) {
+                                if (continuesWordAfterQuote(next) or self.paren_depth > 0) {
                                     self.state = .word;
                                     continue;
                                 }
@@ -1056,7 +1145,7 @@ pub const Lexer = struct {
                         if (self.paren_depth == 0) {
                             _ = self.advance();
                             if (self.peek()) |next| {
-                                if (!isOperator(next)) {
+                                if (continuesWordAfterQuote(next)) {
                                     self.state = .word;
                                     continue;
                                 }
@@ -1079,7 +1168,7 @@ pub const Lexer = struct {
                         if (self.paren_depth == 0) {
                             _ = self.advance();
                             if (self.peek()) |next| {
-                                if (!isOperator(next)) {
+                                if (continuesWordAfterQuote(next)) {
                                     self.state = .word;
                                     continue;
                                 }
@@ -1097,14 +1186,32 @@ pub const Lexer = struct {
                     const ch = c.?;
                     if (ch == '\'') {
                         _ = self.advance();
+                        const continues = if (self.peek()) |next| continuesWordAfterQuote(next) else false;
+                        // A whole-word $'...' is a plain literal token: drop the
+                        // opening marker and keep the decoded bytes as they are,
+                        // so $'\x01'..$'\x04' are data, not sentinels.
+                        if (!continues and self.dsq_mark == 1) {
+                            const b = self.buf[self.buf_idx][0..self.buf_len];
+                            std.mem.copyForwards(u8, b[0 .. b.len - 1], b[1..]);
+                            self.buf_len -= 1;
+                            self.state = .normal;
+                            return self.makeToken(.String);
+                        }
+                        // In a mixed word the decoded text is literal: its '$'
+                        // and '`' are not expansions, and the region is quoted
+                        // for splitting and globbing.
+                        for (self.buf[self.buf_idx][self.dsq_mark..self.buf_len]) |*b| {
+                            if (b.* == '$') b.* = LIT_DOLLAR else if (b.* == '`') b.* = LIT_BACKTICK;
+                        }
+                        self.bufAppend(QUOTE_END);
                         if (self.peek()) |next| {
-                            if (!isOperator(next)) {
+                            if (continuesWordAfterQuote(next)) {
                                 self.state = .word;
                                 continue;
                             }
                         }
                         self.state = .normal;
-                        return self.makeToken(.String);
+                        return self.finishQuoted(.String);
                     }
                     if (ch == '\\') {
                         _ = self.advance();
@@ -1173,7 +1280,7 @@ pub const Lexer = struct {
                     if (ch == '`') {
                         _ = self.advance();
                         if (self.peek()) |next| {
-                            if (!isOperator(next)) {
+                            if (continuesWordAfterQuote(next)) {
                                 self.state = .word;
                                 continue;
                             }
@@ -1235,6 +1342,14 @@ pub const Lexer = struct {
                         switch (ch) {
                             '$' => self.bufAppend(LIT_DOLLAR),
                             '`' => self.bufAppend(LIT_BACKTICK),
+                            // A backslash-quoted character that brace expansion,
+                            // globbing or splitting would otherwise act on is
+                            // marked as a one-byte quoted region (`\{a,b\}`, `\*`).
+                            '{', '}', ',', '*', '?', '[', ']', '~', ' ', '\t' => {
+                                self.bufAppend(QUOTE_BEGIN);
+                                self.bufAppend(ch);
+                                self.bufAppend(QUOTE_END);
+                            },
                             else => self.bufAppend(ch),
                         }
                         self.state = .word;
@@ -1276,22 +1391,11 @@ pub const Lexer = struct {
 
     fn switchToBuf(self: *Self) void {
         if (!self.use_buf) {
-            // Copy the token accumulated so far into the fixed buffer.
-            //
-            // The length must be clamped: a token can already be longer than
-            // MAX_TOKEN_LENGTH when this runs (nothing bounds input scanning
-            // before the first escape forces buffering), and the unclamped
-            // @memcpy wrote past the end of a 1024-byte array — a panic under
-            // safety checks, an out-of-bounds write without them. Reachable
-            // from a >1024-character word followed by any backslash escape.
-            //
-            // Truncating rather than erroring matches bufAppend, which already
-            // caps silently at MAX_TOKEN_LENGTH, so an over-long token behaves
-            // the same whichever path built it.
+            // Copy the token accumulated so far into the buffer, which init
+            // sized past any token this input can produce.
             const current = self.input[self.token_start..self.pos];
-            const n = @min(current.len, types.MAX_TOKEN_LENGTH);
-            @memcpy(self.buf[self.buf_idx][0..n], current[0..n]);
-            self.buf_len = n;
+            @memcpy(self.buf[self.buf_idx][0..current.len], current);
+            self.buf_len = current.len;
             self.use_buf = true;
         }
     }
@@ -1360,6 +1464,14 @@ const operator_table: [256]bool = blk: {
 
 inline fn isOperator(c: u8) bool {
     return operator_table[c];
+}
+
+/// After a closing quote or an expansion, does the word go on? '{' and '}' are only special
+/// as separate reserved words; glued to a quote they are word characters
+/// (`'host'{s,name}`, `{x,"y z"}`). Treating them as operators here ended
+/// the word and the stray `}` swallowed the rest of the line.
+inline fn continuesWordAfterQuote(c: u8) bool {
+    return !isOperator(c) or c == '{' or c == '}';
 }
 
 fn hexDigit(c: u8) ?u8 {

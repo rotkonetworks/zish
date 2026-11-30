@@ -1,6 +1,68 @@
 //! brace.zig — brace expansion ({a,b,c}, {1..5}), extracted from Shell.zig.
 //! Pure over an allocator + input string; no shell state.
 const std = @import("std");
+const lexer = @import("lexer.zig");
+
+/// Index of the byte that ends an opaque region starting at `i`, or null when
+/// `i` does not start one. Quoted regions (the lexer's QUOTE_BEGIN..QUOTE_END)
+/// and `${...}` are never brace syntax: `'{a,b}'` and `${x,,}` stay literal.
+fn opaqueEnd(input: []const u8, i: usize) ?usize {
+    if (input[i] == lexer.QUOTE_BEGIN) {
+        return std.mem.indexOfScalarPos(u8, input, i + 1, lexer.QUOTE_END) orelse input.len - 1;
+    }
+    if (input[i] == '$' and i + 1 < input.len and input[i + 1] == '{') {
+        var depth: u32 = 1;
+        var j = i + 2;
+        while (j < input.len) : (j += 1) {
+            if (input[j] == '{') depth += 1 else if (input[j] == '}') {
+                depth -= 1;
+                if (depth == 0) return j;
+            }
+        }
+        return input.len - 1;
+    }
+    return null;
+}
+
+const Group = struct { start: usize, end: usize };
+
+/// The first complete brace group with an unquoted top-level ',' or '..'.
+/// The single owner of "where is the brace group", shared by the detector and
+/// the expander so they cannot disagree.
+fn findGroup(input: []const u8) ?Group {
+    var search: usize = 0;
+    while (search < input.len) {
+        var start: ?usize = null;
+        var depth: u32 = 0;
+        var has_sep = false;
+        var i = search;
+        while (i < input.len) : (i += 1) {
+            if (opaqueEnd(input, i)) |e| {
+                i = e;
+                continue;
+            }
+            const c = input[i];
+            if (c == '{') {
+                if (depth == 0) start = i;
+                depth += 1;
+            } else if (c == '}') {
+                if (depth > 0) {
+                    depth -= 1;
+                    if (depth == 0) {
+                        if (has_sep) return .{ .start = start.?, .end = i };
+                        // `{x}` is literal; look for a later group.
+                        break;
+                    }
+                }
+            } else if (depth == 1) {
+                if (c == ',' or (c == '.' and i + 1 < input.len and input[i + 1] == '.')) has_sep = true;
+            }
+        }
+        if (start == null or i >= input.len) return null;
+        search = start.? + 1;
+    }
+    return null;
+}
 
 // limits to prevent pathological input from causing resource exhaustion
 const BRACE_MAX_DEPTH: u8 = 10; // max nesting depth for brace expansion
@@ -59,40 +121,13 @@ fn expandBracesWithDepth(allocator: std.mem.Allocator, input: []const u8, depth:
         return result;
     }
 
-    // find the first complete brace group
-    var brace_start: ?usize = null;
-    var brace_end: ?usize = null;
-    var brace_depth: u32 = 0;
-    var has_comma_or_range = false;
-
-    for (input, 0..) |c, i| {
-        if (c == '{') {
-            if (brace_depth == 0) brace_start = i;
-            brace_depth += 1;
-        } else if (c == '}') {
-            if (brace_depth > 0) {
-                brace_depth -= 1;
-                if (brace_depth == 0) {
-                    brace_end = i;
-                    break;
-                }
-            }
-        } else if (brace_depth == 1) {
-            if (c == ',' or (c == '.' and i + 1 < input.len and input[i + 1] == '.')) {
-                has_comma_or_range = true;
-            }
-        }
-    }
-
-    // no valid brace pattern found
-    if (brace_start == null or brace_end == null or !has_comma_or_range) {
+    const group = findGroup(input) orelse {
         const result = try allocator.alloc([]const u8, 1);
         result[0] = try allocator.dupe(u8, input);
         return result;
-    }
-
-    const start = brace_start.?;
-    const end = brace_end.?;
+    };
+    const start = group.start;
+    const end = group.end;
     const prefix = input[0..start];
     const suffix = input[end + 1 ..];
     const brace_content = input[start + 1 .. end];
@@ -188,7 +223,13 @@ fn expandBracesWithDepth(allocator: std.mem.Allocator, input: []const u8, depth:
     if (expansions.items.len == 0) {
         var item_start: usize = 0;
         var item_depth: u32 = 0;
-        for (brace_content, 0..) |c, i| {
+        var i: usize = 0;
+        while (i < brace_content.len) : (i += 1) {
+            if (opaqueEnd(brace_content, i)) |e| {
+                i = e; // a quoted ',' does not separate alternatives
+                continue;
+            }
+            const c = brace_content[i];
             if (c == '{') {
                 item_depth += 1;
             } else if (c == '}') {
@@ -246,33 +287,5 @@ pub fn freeBraceResults(allocator: std.mem.Allocator, results: [][]const u8) voi
 /// and any commas/dots inside it (e.g. ${x,,}, ${x/a,b/c}) must not be mistaken for a
 /// brace-list/range. Such groups are skipped whole.
 pub fn hasBracePattern(input: []const u8) bool {
-    var depth: u32 = 0;
-    var has_content = false;
-    var i: usize = 0;
-    while (i < input.len) : (i += 1) {
-        const c = input[i];
-        if (c == '{') {
-            // Parameter expansion `${` — skip the balanced group.
-            if (i > 0 and input[i - 1] == '$') {
-                var pdepth: u32 = 1;
-                i += 1;
-                while (i < input.len and pdepth > 0) : (i += 1) {
-                    if (input[i] == '{') pdepth += 1 else if (input[i] == '}') pdepth -= 1;
-                    if (pdepth == 0) break;
-                }
-                continue;
-            }
-            depth += 1;
-        } else if (c == '}') {
-            if (depth > 0) {
-                depth -= 1;
-                if (depth == 0 and has_content) return true;
-            }
-        } else if (depth == 1) {
-            if (c == ',' or (c == '.' and i + 1 < input.len and input[i + 1] == '.')) {
-                has_content = true;
-            }
-        }
-    }
-    return false;
+    return findGroup(input) != null;
 }
