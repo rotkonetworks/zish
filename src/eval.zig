@@ -2991,6 +2991,10 @@ fn needsQuoteAwareFields(item: []const u8) bool {
         const end = expansionEnd(item, at);
         const body = item[at + 2 .. @max(at + 2, end -| 1)];
         if (std.mem.indexOfAny(u8, body, "\"'\\") != null) return true;
+        // `${a[@]+word}`: the flat expander gets array set-ness wrong.
+        if (std.mem.indexOf(u8, body, "[@]") orelse std.mem.indexOf(u8, body, "[*]")) |k| {
+            if (k + 3 < body.len and std.mem.indexOfScalar(u8, ":-+", body[k + 3]) != null) return true;
+        }
         i = @max(end, at + 2);
     }
     return false;

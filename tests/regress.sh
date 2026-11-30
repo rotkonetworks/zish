@@ -1236,6 +1236,7 @@ same_as_bash "\${1+\"\$@\"} keeps fields"              'f(){ printf "[%s]" ${1+"
 same_as_bash "\"\${1+\$@}\" keeps fields"              'f(){ printf "[%s]" "${1+$@}"; echo; }; f a "b c"'
 same_as_bash "\${x:+\"w\"} \${x-\"w\"} operand quoting" 'x="p q"; printf "[%s]" ${x+"$x"} ${x:+"$x"} ${y-"$x"} ${y:-"$x"} ${y-"a b" c} ${x+$x}; echo'
 same_as_bash "\${a[@]+\"\${a[@]}\"} arrays"            'a=(x "y z"); printf "[%s]" ${a[@]+"${a[@]}"}; echo; b=(); printf "[%s]" ${b[@]+"${b[@]}"}; echo'
+same_as_bash "\${a[@]+word} unquoted"                 'a=(x "y z"); echo ${a[@]+set} ${a[@]:-d} "${a[@]+set}"; b=(); echo "[${b[@]+set}]" ${b[@]-dflt}'
 same_as_bash "operand escapes and nesting"             'x="p q"; printf "[%s]" ${u-'"'"'a  b'"'"'} ${u-a\ b} ${u-"a\"b"} ${y:-${z:-"$x"}} ${u-"*"}; echo'
 same_as_bash "pre\"\$@\"post splits at params"         'set -- 1 "2 3"; printf "[%s]" ${1+pre"$@"post} pre"$@"post; echo'
 same_as_bash "mixed quoting in echo/test fast paths"   'echo "a"#b c'"'"'#'"'"'d; [ a"b" = ab ] && echo eq; v=$(echo a"b c"); echo "$v"'

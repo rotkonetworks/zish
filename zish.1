@@ -4,11 +4,11 @@ zish \- a fast shell with vim editing and job control
 .SH SYNOPSIS
 .B zish
 [\fB\-l\fR]
-[\fB\-c\fR \fIcommand\fR]
 [\fB\-\-profile\fR \fIname\fR]
 [\fB\-\-allow\-write\fR \fIpaths\fR]
 [\fB\-\-version\fR]
 [\fB\-\-help\fR]
+[\fB\-c\fR \fIcommand\fR [\fIname\fR [\fIarguments\fR...]]]
 [\fIscript\fR [\fIarguments\fR...]]
 .SH DESCRIPTION
 .B zish
@@ -22,8 +22,13 @@ When given \fB\-c\fR, it executes the command string.
 When given a script path, it executes the script.
 .SH OPTIONS
 .TP
-.BR \-c " " \fIcommand\fR
+.BR \-c " " \fIcommand\fR " [" \fIname\fR " [" \fIarguments\fR ...]]
 Execute \fIcommand\fR and exit.
+As in bash, \fB\-c\fR is a flag and \fIcommand\fR is the first operand,
+so other options may follow it (\fBzish \-c \-l\fR \fIcommand\fR, \fBzish \-lc\fR \fIcommand\fR).
+The next operand becomes \fB$0\fR and the rest \fB$1\fR... .
+Put \fB\-\-profile\fR and \fB\-\-allow\-write\fR before \fB\-c\fR;
+directly after the command string they are refused.
 .TP
 .BR \-\-version
 Print version information and exit.
@@ -836,6 +841,8 @@ Custom keybinding overrides.
 The exit status is that of the last command executed,
 or 0 if no command was executed.
 With \fB\-c\fR, the exit status is that of the command string.
+A command that is not found exits 127; one that is found but cannot be
+executed exits 126.
 .SH EXAMPLES
 Run a command:
 .RS

@@ -124,9 +124,9 @@ pub const Outcome = struct {
     /// Child was stopped (Ctrl+Z); it has been registered as a stopped job
     /// and the "[n]+ Stopped" notice printed.
     stopped: bool,
-    /// Child exited normally (so `code` is its real exit status - the
-    /// "command not found" message must only fire on exited && code==127,
-    /// never on the unreachable-decode fallback).
+    /// Child exited normally, so `code` is its real exit status rather than
+    /// the unreachable-decode fallback. (Exec failures are reported by the
+    /// child itself; a 127 here says nothing about "not found".)
     exited: bool,
 };
 

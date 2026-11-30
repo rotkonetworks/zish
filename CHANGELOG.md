@@ -1,5 +1,21 @@
 # changelog
 
+## unreleased
+
+### fixed
+- `-c` is a flag and the command is the first operand, so `zish -c -l CMD` and `zish -lc CMD` work as in bash (#9). `--profile` directly after the command string is refused.
+- Exec failures are reported by the command on its own stderr, after its redirections, with 126/127 as in bash (#10, #11).
+- `hash NAME` is silent and fails on a miss (#12). `exec -a NAME` and `exec -l` (#13).
+- Quoting inside a word: quoted parts of a mixed word are not split or globbed, and `${x+word}` operands keep their own quoting, so `${1+"$@"}` works (#14, #15).
+- Heredocs inside `eval` and inside `"$(...)"`; `\$`, `` \` `` and `\\` in unquoted heredoc bodies (#16, #17, #18).
+- Quoted words longer than 1 KiB are no longer cut short (#19).
+- A `}` glued to a quote or expansion no longer drops the rest of the line (#20).
+- Brace expansion skips quoted text and works after a quoted prefix (#21).
+- `case` and `[[ == ]]` match quoted pattern characters literally (#22).
+- Parse errors go to stderr (#23). Alias expansion keeps argument quoting (#24).
+
+zish now works as Claude Code's shell (`CLAUDE_CODE_SHELL` pointing at a symlink named `bash`).
+
 ## v0.25.5
 
 ### added
