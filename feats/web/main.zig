@@ -60,7 +60,7 @@ fn curlGet(init: std.process.Init, url: []const u8) ?[]u8 {
     defer for (held[0..nh]) |h| alloc.free(h);
     const push = struct {
         fn z(s: []const u8, h: [][]u8, nhp: *usize, av: []?[*:0]const u8, np: *usize) bool {
-            const dz = alloc.dupeZ(u8, s) catch return false;
+            const dz = alloc.dupeSentinel(u8, s, 0) catch return false;
             h[nhp.*] = dz;
             nhp.* += 1;
             av[np.*] = dz.ptr;
@@ -101,7 +101,7 @@ fn curlGet(init: std.process.Init, url: []const u8) ?[]u8 {
     }
     _ = linux.close(fds[0]);
     var status: u32 = 0;
-    _ = linux.waitpid(@intCast(pid), &status, 0);
+    _ = linux.waitpid(@intCast(pid), @ptrCast(&status), 0);
     // A failed fetch is not an empty page. curl exits non-zero for a DNS
     // failure, a timeout, or a refused connection, and returning an empty slice
     // for those made the caller report success with no output — indistinguishable

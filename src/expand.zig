@@ -969,7 +969,7 @@ pub fn createCaptureFile() !compat.posix.fd_t {
     var attempt: u8 = 0;
     while (true) {
         compat.posix.randomBytes(&rnd);
-        const path = std.fmt.bufPrintZ(&name_buf, "/tmp/zish_capture_{s}", .{std.fmt.bytesToHex(rnd, .lower)}) catch return error.NameTooLong;
+        const path = std.fmt.bufPrintSentinel(&name_buf, "/tmp/zish_capture_{s}", .{std.fmt.bytesToHex(rnd, .lower)}, 0) catch return error.NameTooLong;
         if (compat.posix.openZ(path.ptr, O{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600)) |fd| {
             std.Io.Dir.deleteFileAbsolute(compat.io(), path) catch {};
             return fd;

@@ -183,12 +183,12 @@ fn spawn(shell: *Shell, bin_path: []const u8, args: []const []const u8, untruste
         for (held.items) |h| alloc.free(h);
         held.deinit(alloc);
     }
-    const argv0 = try alloc.dupeZ(u8, bin_path);
+    const argv0 = try alloc.dupeSentinel(u8, bin_path, 0);
     try held.append(alloc, argv0);
     argv[0] = argv0.ptr;
     var n: usize = 1;
     for (args) |a| {
-        const dz = try alloc.dupeZ(u8, a);
+        const dz = try alloc.dupeSentinel(u8, a, 0);
         try held.append(alloc, dz);
         argv[n] = dz.ptr;
         n += 1;
@@ -235,8 +235,8 @@ fn spawn(shell: *Shell, bin_path: []const u8, args: []const []const u8, untruste
 fn strippedEnv(alloc: std.mem.Allocator) ?[*:null]const ?[*:0]const u8 {
     const home = compat.getEnvVarOwned(alloc, "HOME") catch return null;
     const home_s = std.fmt.allocPrint(alloc, "HOME={s}", .{home}) catch return null;
-    const home_env = alloc.dupeZ(u8, home_s) catch return null;
-    const path_env = alloc.dupeZ(u8, "PATH=/usr/local/bin:/usr/bin:/bin") catch return null;
+    const home_env = alloc.dupeSentinel(u8, home_s, 0) catch return null;
+    const path_env = alloc.dupeSentinel(u8, "PATH=/usr/local/bin:/usr/bin:/bin", 0) catch return null;
     const envp = alloc.alloc(?[*:0]const u8, 3) catch return null;
     envp[0] = home_env.ptr;
     envp[1] = path_env.ptr;
@@ -429,11 +429,11 @@ pub fn sessionsDir(alloc: std.mem.Allocator, buf: []u8) ![]const u8 {
     const home = compat.getEnvVarOwned(alloc, "HOME") catch return error.NoHome;
     defer alloc.free(home);
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
-    const parent = try std.fmt.bufPrintZ(&pbuf, "{s}/.zish", .{home});
+    const parent = try std.fmt.bufPrintSentinel(&pbuf, "{s}/.zish", .{home}, 0);
     _ = std.c.mkdir(parent.ptr, 0o700);
     const dir = try std.fmt.bufPrint(buf, "{s}/.zish/sessions", .{home});
     var dz: [std.fs.max_path_bytes]u8 = undefined;
-    const dirz = try std.fmt.bufPrintZ(&dz, "{s}", .{dir});
+    const dirz = try std.fmt.bufPrintSentinel(&dz, "{s}", .{dir}, 0);
     _ = std.c.mkdir(dirz.ptr, 0o700);
     return dir;
 }
@@ -465,7 +465,7 @@ const Ctl = struct { fd: compat.posix.fd_t, path: ?[]u8 };
 fn openCtlFifo(alloc: std.mem.Allocator, id: u32) Ctl {
     const path = ctlPathAlloc(alloc, id) orelse return .{ .fd = -1, .path = null };
     var pz: [std.fs.max_path_bytes]u8 = undefined;
-    const pathz = std.fmt.bufPrintZ(&pz, "{s}", .{path}) catch {
+    const pathz = std.fmt.bufPrintSentinel(&pz, "{s}", .{path}, 0) catch {
         alloc.free(path);
         return .{ .fd = -1, .path = null };
     };
@@ -536,7 +536,7 @@ fn writeMeta(shell: *Shell, s: *const Session) void {
     b.appendSlice(alloc, "}\n") catch return;
 
     var pz: [std.fs.max_path_bytes]u8 = undefined;
-    const pathz = std.fmt.bufPrintZ(&pz, "{s}", .{path}) catch return;
+    const pathz = std.fmt.bufPrintSentinel(&pz, "{s}", .{path}, 0) catch return;
     const fd = compat.posix.openZ(pathz.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600) catch return;
     defer compat.posix.close(fd);
     writeAllFd(fd, b.items);
@@ -559,7 +559,7 @@ fn openTranscript(shell: *Shell, id: u32, name: []const u8) !Transcript {
     const path = try std.fmt.allocPrint(alloc, "{s}/{d}-{d}-{s}.jsonl", .{ dir, std.c.getpid(), id, safe[0..nlen] });
     errdefer alloc.free(path);
     var zbuf: [std.fs.max_path_bytes]u8 = undefined;
-    const pathz = try std.fmt.bufPrintZ(&zbuf, "{s}", .{path});
+    const pathz = try std.fmt.bufPrintSentinel(&zbuf, "{s}", .{path}, 0);
     const fd = try compat.posix.openZ(pathz.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, 0o600);
 
     var hdr: [200]u8 = undefined;
@@ -1009,7 +1009,7 @@ fn sweepRecord(full: []const u8, parsed: std.json.Value) void {
     if (objStr(parsed, "ctl")) |ctl| {
         if (ctl.len > 0) {
             var cz: [std.fs.max_path_bytes]u8 = undefined;
-            if (std.fmt.bufPrintZ(&cz, "{s}", .{ctl})) |ctlz| {
+            if (std.fmt.bufPrintSentinel(&cz, "{s}", .{ctl}, 0)) |ctlz| {
                 std.Io.Dir.deleteFileAbsolute(compat.io(), ctlz) catch {};
             } else |_| {}
         }
@@ -1225,7 +1225,7 @@ fn sendRemoteCtl(shell: *Shell, id: u32, line: []const u8) !u8 {
     }
 
     var pz: [std.fs.max_path_bytes]u8 = undefined;
-    const pathz = std.fmt.bufPrintZ(&pz, "{s}", .{ctl_path.?}) catch return 1;
+    const pathz = std.fmt.bufPrintSentinel(&pz, "{s}", .{ctl_path.?}, 0) catch return 1;
     // O_NONBLOCK write-open: ENXIO = no reader = the host died since the
     // liveness probe. Loud, never hangs.
     const fd = compat.posix.openZ(pathz.ptr, .{ .ACCMODE = .WRONLY, .NONBLOCK = true, .CLOEXEC = true }, 0) catch {
@@ -1254,7 +1254,7 @@ pub fn finishSession(shell: *Shell, idx: usize) void {
     if (s.ctl_fd >= 0) compat.posix.close(s.ctl_fd);
     if (s.ctl_path) |cp| {
         var pz: [std.fs.max_path_bytes]u8 = undefined;
-        if (std.fmt.bufPrintZ(&pz, "{s}", .{cp})) |pathz| {
+        if (std.fmt.bufPrintSentinel(&pz, "{s}", .{cp}, 0)) |pathz| {
             std.Io.Dir.deleteFileAbsolute(compat.io(), pathz) catch {};
         } else |_| {}
         alloc.free(cp);

@@ -144,7 +144,7 @@ fn runCheckerIn(init: std.process.Init, args: []const []const u8, timeout_s: u32
     var n: usize = 0;
     const push = struct {
         fn z(s: []const u8, h: [][]u8, nhp: *usize, av: []?[*:0]const u8, np: *usize) bool {
-            const dz = alloc.dupeZ(u8, s) catch return false;
+            const dz = alloc.dupeSentinel(u8, s, 0) catch return false;
             h[nhp.*] = dz;
             nhp.* += 1;
             av[np.*] = dz.ptr;
@@ -190,7 +190,7 @@ fn runCheckerIn(init: std.process.Init, args: []const []const u8, timeout_s: u32
     const data = slurp(fds[0], MAX_IN);
     _ = linux.close(fds[0]);
     var status: u32 = 0;
-    _ = linux.waitpid(@intCast(pid), &status, 0);
+    _ = linux.waitpid(@intCast(pid), @ptrCast(&status), 0);
     const code: u8 = if ((status & 0x7f) != 0) 128 else @intCast((status >> 8) & 0xff);
     return .{ .out = data, .code = code };
 }
@@ -376,7 +376,7 @@ const Walker = struct {
                         if (w.walkDir(@intCast(sub), depth + 1)) |s| return s;
                         continue;
                     }
-                    const err = linux.errno(@bitCast(sub));
+                    const err = linux.errno(sub);
                     if (err != .NOTDIR) return w.fail(.inconclusive, "cannot open directory");
                     // ENOTDIR: a non-directory; fall through to the file check.
                 }

@@ -19,7 +19,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("main.zig"),
         .target = target,
         .optimize = optimize,
-        .strip = optimize != .Debug,
+        .strip = optimize != .debug,
     });
     const exe = b.addExecutable(.{ .name = "jevx", .root_module = mod });
     b.installArtifact(exe);

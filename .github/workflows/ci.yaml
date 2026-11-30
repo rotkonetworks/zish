@@ -25,10 +25,10 @@ jobs:
       - name: checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: setup zig 0.16.0
+      - name: setup zig 0.17.0
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
-          version: 0.16.0
+          version: 0.17.0
 
       # LTO off in CI for speed; -Doptimize path exercised the same as release.
       - name: build (release)
@@ -78,10 +78,10 @@ jobs:
       - name: checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: setup zig 0.16.0
+      - name: setup zig 0.17.0
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
-          version: 0.16.0
+          version: 0.17.0
 
       - name: build .deb
         run: packaging/deb/build.sh ${{ matrix.arch }} "" dist
@@ -106,10 +106,10 @@ jobs:
       - name: checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: setup zig 0.16.0
+      - name: setup zig 0.17.0
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
-          version: 0.16.0
+          version: 0.17.0
 
       # --prefix keeps the cross output away from zig-out (a foreign binary there
       # once broke bench.sh with "Exec format error").

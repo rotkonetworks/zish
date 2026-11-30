@@ -466,12 +466,12 @@ fn setOption(a: std.mem.Allocator, tok: []const u8, flags: *std.ArrayListUnmanag
     else if (std.mem.eql(u8, name, "export")) {
         if (val) |v| {
             try flags.append(a, "-E");
-            return flags.append(a, try a.dupeZ(u8, v));
+            return flags.append(a, try a.dupeSentinel(u8, v, 0));
         }
         return flags.append(a, "-e");
     } else return fail("unknown `set` option (lines nul probs quiet text invert json local export[=PFX] model=M batch=N)");
     try flags.append(a, flag);
-    try flags.append(a, try a.dupeZ(u8, val orelse return fail("this `set` option needs =VALUE")));
+    try flags.append(a, try a.dupeSentinel(u8, val orelse return fail("this `set` option needs =VALUE"), 0));
 }
 
 fn isIdent(s: []const u8) bool {
@@ -917,7 +917,7 @@ fn checkSocket(a: std.mem.Allocator, p: []const u8) error{ SocketUnsafe, OutOfMe
     if (!std.fs.path.isAbsolute(p)) return sockErr(p, "is not an absolute path");
     const mask: linux.STATX = .{ .TYPE = true, .MODE = true, .UID = true };
     var sx: linux.Statx = undefined;
-    const pz = try a.dupeZ(u8, p);
+    const pz = try a.dupeSentinel(u8, p, 0);
     switch (linux.errno(linux.statx(linux.AT.FDCWD, pz, linux.AT.SYMLINK_NOFOLLOW, mask, &sx))) {
         .SUCCESS => {},
         .NOENT, .NOTDIR => return sockErr(p, "does not exist: is the local server running?"),
@@ -926,7 +926,7 @@ fn checkSocket(a: std.mem.Allocator, p: []const u8) error{ SocketUnsafe, OutOfMe
     if (sx.mode & linux.S.IFMT == linux.S.IFLNK) return sockErr(p, "is a symlink");
     if (sx.mode & linux.S.IFMT != linux.S.IFSOCK) return sockErr(p, "is not a socket");
     if (sx.uid != linux.getuid()) return sockErr(p, "is not owned by you");
-    const dir = try a.dupeZ(u8, std.fs.path.dirname(p) orelse "/");
+    const dir = try a.dupeSentinel(u8, std.fs.path.dirname(p) orelse "/", 0);
     switch (linux.errno(linux.statx(linux.AT.FDCWD, dir, linux.AT.SYMLINK_NOFOLLOW, mask, &sx))) {
         .SUCCESS => {},
         else => return sockErr(dir, "cannot be checked"),
@@ -951,7 +951,7 @@ fn fetchCurl(a: std.mem.Allocator, endpoint: []const u8, socket: ?[]const u8, ke
     defer _ = linux.close(cfg_fd);
     const body_fd = memfd("jevx-body", body) orelse return null;
     defer _ = linux.close(body_fd);
-    const url = a.dupeZ(u8, endpoint) catch return null;
+    const url = a.dupeSentinel(u8, endpoint, 0) catch return null;
 
     var av: std.ArrayListUnmanaged(?[*:0]const u8) = .empty;
     av.appendSlice(a, &.{
@@ -966,7 +966,7 @@ fn fetchCurl(a: std.mem.Allocator, endpoint: []const u8, socket: ?[]const u8, ke
         "-w",             "\n%{http_code}",
     }) catch return null;
     if (socket) |sp| {
-        const spz = a.dupeZ(u8, sp) catch return null;
+        const spz = a.dupeSentinel(u8, sp, 0) catch return null;
         av.appendSlice(a, &.{ "--unix-socket", spz.ptr }) catch return null;
     }
     av.appendSlice(a, &.{ "--url", url.ptr, null }) catch return null;
@@ -1014,7 +1014,7 @@ fn fetchCurl(a: std.mem.Allocator, endpoint: []const u8, socket: ?[]const u8, ke
     }
     _ = linux.close(fds[0]);
     var st: u32 = 0;
-    while (linux.errno(linux.waitpid(pid, &st, 0)) == .INTR) {}
+    while (linux.errno(linux.waitpid(pid, @ptrCast(&st), 0)) == .INTR) {}
     if (overflow) return null;
     if (!linux.W.IFEXITED(st) or linux.W.EXITSTATUS(st) != 0) return null;
     const outb = buf.items;

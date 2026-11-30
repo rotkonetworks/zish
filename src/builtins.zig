@@ -1734,7 +1734,7 @@ fn exec(shell: *Shell, args: []const []const u8) !u8 {
     const envp = eval_mod.buildEnvironment(shell) catch
         @as([*:null]const ?[*:0]const u8, @ptrCast(std.c.environ));
 
-    const path_z = try shell.allocator.dupeZ(u8, full_path);
+    const path_z = try shell.allocator.dupeSentinel(u8, full_path, 0);
     // execvpeZ returns an error value; it never returns on success.
     const err = compat.posix.execvpeZ(path_z.ptr, argv, envp);
     // bash: 127 and "not found" when nothing was found, 126 otherwise.
@@ -2069,7 +2069,7 @@ fn kill(shell: *Shell, args: []const []const u8) !u8 {
     // -l lists signal names, derived from the one authoritative Signal enum
     // (shared with `trap`) so the list can never drift from what's accepted.
     if (std.mem.eql(u8, args[1], "-l")) {
-        inline for (std.meta.fields(Shell.TrapTable.Signal), 0..) |f, i| {
+        inline for (@import("compat.zig").enumFields(Shell.TrapTable.Signal), 0..) |f, i| {
             if (i > 0) try shell.stdout().writeByte(' ');
             try shell.stdout().writeAll(f.name);
         }
@@ -2254,7 +2254,7 @@ fn trap(shell: *Shell, args: []const []const u8) !u8 {
 
     // trap (no args) - list all traps
     if (args.len == 1) {
-        inline for (std.meta.fields(TrapTable.Signal)) |field| {
+        inline for (@import("compat.zig").enumFields(TrapTable.Signal)) |field| {
             const sig: TrapTable.Signal = @enumFromInt(field.value);
             if (shell.traps.get(sig)) |cmd| {
                 try shell.stdout().print("trap -- '{s}' {s}\n", .{ cmd, field.name });
@@ -2266,7 +2266,7 @@ fn trap(shell: *Shell, args: []const []const u8) !u8 {
     // trap -l - list signal names
     if (args.len == 2 and std.mem.eql(u8, args[1], "-l")) {
         var col: usize = 0;
-        inline for (std.meta.fields(TrapTable.Signal)) |field| {
+        inline for (@import("compat.zig").enumFields(TrapTable.Signal)) |field| {
             try shell.stdout().print("{d:>2}) SIG{s:<8}", .{ field.value, field.name });
             col += 1;
             if (col % 4 == 0) {
@@ -2281,7 +2281,7 @@ fn trap(shell: *Shell, args: []const []const u8) !u8 {
     if (args.len >= 2 and std.mem.eql(u8, args[1], "-p")) {
         if (args.len == 2) {
             // print all traps (same as no args)
-            inline for (std.meta.fields(TrapTable.Signal)) |field| {
+            inline for (@import("compat.zig").enumFields(TrapTable.Signal)) |field| {
                 const sig: TrapTable.Signal = @enumFromInt(field.value);
                 if (shell.traps.get(sig)) |cmd| {
                     try shell.stdout().print("trap -- '{s}' {s}\n", .{ cmd, field.name });
@@ -2850,7 +2850,7 @@ fn printHistogram(writer: anytype, samples: []const BenchSample) !void {
 
     // create buckets
     const num_buckets: usize = 10;
-    var buckets: [10]usize = [_]usize{0} ** 10;
+    var buckets: [10]usize = @splat(0);
     const range: f64 = @floatFromInt(max_ns - min_ns);
     const bucket_size = range / @as(f64, @floatFromInt(num_buckets));
 

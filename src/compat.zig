@@ -129,8 +129,43 @@ pub const posix = struct {
     pub const sigprocmask = std.posix.sigprocmask;
     pub const sigemptyset = std.posix.sigemptyset;
     pub const termios = std.posix.termios;
-    pub const tcgetattr = std.posix.tcgetattr;
-    pub const tcsetattr = std.posix.tcsetattr;
+    // Terminal attributes through the raw TCGETS/TCSETS ioctls, never libc.
+    // Zig 0.17's std.c.termios on Linux is the 44-byte *kernel* struct, but
+    // glibc's tcgetattr fills its own 60-byte struct termios: linking libc
+    // and calling it smashed the caller's stack (the interactive shell died
+    // with SIGILL at startup). The ioctls take exactly the kernel layout that
+    // std.os.linux.termios declares, on 0.16 and 0.17 alike.
+    comptime {
+        std.debug.assert(std.posix.termios == std.os.linux.termios);
+    }
+
+    pub fn tcgetattr(handle: fd_t) std.posix.TermiosGetError!std.posix.termios {
+        const linux = std.os.linux;
+        while (true) {
+            var term: linux.termios = undefined;
+            switch (linux.errno(linux.tcgetattr(handle, &term))) {
+                .SUCCESS => return term,
+                .INTR => continue,
+                // A closed fd is not a terminal; fail like one instead of
+                // tripping std's `unreachable`.
+                .NOTTY, .BADF => return error.NotATerminal,
+                else => |err| return std.posix.unexpectedErrno(err),
+            }
+        }
+    }
+
+    pub fn tcsetattr(handle: fd_t, optional_action: std.os.linux.TCSA, termios_p: std.posix.termios) std.posix.TermiosSetError!void {
+        const linux = std.os.linux;
+        while (true) {
+            switch (linux.errno(linux.tcsetattr(handle, optional_action, &termios_p))) {
+                .SUCCESS => return,
+                .INTR => continue,
+                .NOTTY, .BADF => return error.NotATerminal,
+                .IO => return error.ProcessOrphaned,
+                else => |err| return std.posix.unexpectedErrno(err),
+            }
+        }
+    }
     pub const tcgetpgrp = std.posix.tcgetpgrp;
     pub const tcsetpgrp = std.posix.tcsetpgrp;
     pub const TermioSetPgrpError = std.posix.TermioSetPgrpError;
@@ -735,4 +770,18 @@ test "compat getcwd works" {
     var buf: [4096]u8 = undefined;
     const cwd = try posix.getcwd(&buf);
     try std.testing.expect(cwd.len > 0);
+}
+
+/// One enum member, as `@typeInfo(T).@"enum".fields` gave it before Zig 0.17
+/// split it into parallel `field_names` / `field_values`.
+pub const EnumField = struct { name: [:0]const u8, value: comptime_int };
+
+/// Every member of enum `T`, in declaration order, for `inline for`.
+pub fn enumFields(comptime T: type) [@typeInfo(T).@"enum".field_names.len]EnumField {
+    comptime {
+        const info = @typeInfo(T).@"enum";
+        var out: [info.field_names.len]EnumField = undefined;
+        for (info.field_names, info.field_values, 0..) |name, value, i| out[i] = .{ .name = name, .value = value };
+        return out;
+    }
 }

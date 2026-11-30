@@ -190,7 +190,7 @@ pub fn main(init: std.process.Init) void {
     var n: usize = 0;
     const push = struct {
         fn p(s: []const u8, h: *[64][]u8, nhp: *usize, av: *[64]?[*:0]const u8, np: *usize) bool {
-            const dz = std.heap.page_allocator.dupeZ(u8, s) catch return false;
+            const dz = std.heap.page_allocator.dupeSentinel(u8, s, 0) catch return false;
             h[nhp.*] = dz;
             nhp.* += 1;
             av[np.*] = dz.ptr;
@@ -268,7 +268,7 @@ pub fn main(init: std.process.Init) void {
     // the server has answered (or not): it is a one-shot session, so end it
     _ = linux.kill(@intCast(pid), linux.SIG.TERM);
     var status: u32 = 0;
-    _ = linux.waitpid(@intCast(pid), &status, 0);
+    _ = linux.waitpid(@intCast(pid), @ptrCast(&status), 0);
 
     const raw_answer = answer orelse {
         _ = feat.eprint(init.io, "mcpc: no response for tool {s} within {d}s\n", .{ t, timeout_s });

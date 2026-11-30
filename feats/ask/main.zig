@@ -186,7 +186,7 @@ const HerdrPane = struct {
         const deadline = nowNs() + HERDR_REPORT_WAIT_MS * 1_000_000;
         var status: u32 = 0;
         while (true) {
-            const rc: isize = @bitCast(linux.waitpid(@intCast(pid), &status, linux.W.NOHANG));
+            const rc: isize = @bitCast(linux.waitpid(@intCast(pid), @ptrCast(&status), linux.W.NOHANG));
             if (rc == pid) return;
             if (rc < 0 and linux.errno(@as(usize, @bitCast(rc))) != .INTR) return;
             if (nowNs() >= deadline) break;
@@ -194,7 +194,7 @@ const HerdrPane = struct {
             _ = linux.nanosleep(&ts, &ts);
         }
         _ = linux.kill(@intCast(pid), linux.SIG.KILL);
-        _ = linux.waitpid(@intCast(pid), &status, 0);
+        _ = linux.waitpid(@intCast(pid), @ptrCast(&status), 0);
     }
 };
 

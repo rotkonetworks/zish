@@ -187,7 +187,7 @@ pub const BindableAction = enum(u8) {
 
     /// Parse from string name (used by JSON config loader)
     pub fn fromName(name: []const u8) ?BindableAction {
-        inline for (std.meta.fields(BindableAction)) |field| {
+        inline for (@import("compat.zig").enumFields(BindableAction)) |field| {
             if (std.mem.eql(u8, name, field.name)) {
                 return @enumFromInt(field.value);
             }
@@ -216,7 +216,7 @@ pub const KeyBindings = struct {
     /// Default Ctrl bindings (readline-compatible)
     /// Index = byte_value - 1, so ctrl+a (0x01) = index 0, ctrl+z (0x1A) = index 25
     const default_ctrl: [26]BindableAction = blk: {
-        var t = [_]BindableAction{.none} ** 26;
+        var t: [26]BindableAction = @splat(.none);
         t[0] = .move_line_start;       // ctrl+a (0x01)
         t[1] = .move_left;             // ctrl+b (0x02)
         t[2] = .cancel;                // ctrl+c (0x03)
@@ -245,7 +245,7 @@ pub const KeyBindings = struct {
 
     /// Default Alt bindings
     const default_alt: [128]BindableAction = blk: {
-        var t = [_]BindableAction{.none} ** 128;
+        var t: [128]BindableAction = @splat(.none);
         t['b'] = .move_word_backward;
         t['f'] = .move_word_forward;
         t['e'] = .accept_ghost_char;   // Alt+E: accept one char of ghost text

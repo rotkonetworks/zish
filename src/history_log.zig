@@ -183,7 +183,7 @@ pub const LogWriter = struct {
         header.instance = self.instance_id;
         header.sequence = self.sequence;
         header.timestamp = if (entry.timestamp > 0) entry.timestamp else @intCast(compat.timestamp());
-        header.padding = [_]u8{0} ** 6;
+        header.padding = @splat(0);
 
         // AAD from metadata fields (shared owner: EntryHeader.aad())
         const aad_buf = header.aad();
@@ -448,7 +448,7 @@ test "EntryHeader.aad is stable and matches across independently-built headers" 
     h1.instance = 42;
     h1.sequence = 7;
     h1.timestamp = 1234567890;
-    h1.padding = [_]u8{0xAA} ** 6; // must NOT affect the AAD
+    h1.padding = @splat(0xAA); // must NOT affect the AAD
 
     var h2 = std.mem.zeroes(EntryHeader);
     h2.magic = MAGIC[0..4].*;
@@ -458,7 +458,7 @@ test "EntryHeader.aad is stable and matches across independently-built headers" 
     h2.instance = 42;
     h2.sequence = 7;
     h2.timestamp = 1234567890;
-    h2.padding = [_]u8{0} ** 6; // different padding than h1
+    h2.padding = @splat(0); // different padding than h1
 
     try std.testing.expectEqualSlices(u8, &h1.aad(), &h2.aad());
 

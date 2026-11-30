@@ -449,15 +449,15 @@ fn fetchCurl(io: std.Io, home: []const u8, endpoint: []const u8, key: []const u8
     // curl argv: no secret here. -w writes the status code to stdout after the
     // body is written to the -o file, so we read status and body separately.
     var data_arg: [4096]u8 = undefined;
-    const data = std.fmt.bufPrintZ(&data_arg, "@{s}", .{body_path}) catch return null;
+    const data = std.fmt.bufPrintSentinel(&data_arg, "@{s}", .{body_path}, 0) catch return null;
     var cfg_argz: [4096]u8 = undefined;
-    const cfgz = std.fmt.bufPrintZ(&cfg_argz, "{s}", .{cfg_path}) catch return null;
+    const cfgz = std.fmt.bufPrintSentinel(&cfg_argz, "{s}", .{cfg_path}, 0) catch return null;
     var out_argz: [4096]u8 = undefined;
-    const outz = std.fmt.bufPrintZ(&out_argz, "{s}", .{out_path}) catch return null;
+    const outz = std.fmt.bufPrintSentinel(&out_argz, "{s}", .{out_path}, 0) catch return null;
     var ep_argz: [4096]u8 = undefined;
-    const epz = std.fmt.bufPrintZ(&ep_argz, "{s}", .{endpoint}) catch return null;
+    const epz = std.fmt.bufPrintSentinel(&ep_argz, "{s}", .{endpoint}, 0) catch return null;
     var to_argz: [8]u8 = undefined;
-    const toz = std.fmt.bufPrintZ(&to_argz, "{s}", .{timeoutStr(io)}) catch return null;
+    const toz = std.fmt.bufPrintSentinel(&to_argz, "{s}", .{timeoutStr(io)}, 0) catch return null;
 
     const argv = [_:null]?[*:0]const u8{
         "env", "curl", "-sS", "--max-time", toz.ptr,
@@ -515,7 +515,7 @@ fn execCapture(argv: [*:null]const ?[*:0]const u8) ?[]u8 {
     }
     _ = linux.close(fds[0]);
     var status: u32 = 0;
-    _ = linux.waitpid(@intCast(pid), &status, 0);
+    _ = linux.waitpid(@intCast(pid), @ptrCast(&status), 0);
     return buf.toOwnedSlice(alloc) catch null;
 }
 
@@ -1393,14 +1393,14 @@ fn spawnDetached(args: []const []const u8) ?i32 {
     var nh: usize = 0;
     var n: usize = 0;
     defer for (held[0..nh]) |h| alloc.free(h);
-    const dz = alloc.dupeZ(u8, "env") catch return null;
+    const dz = alloc.dupeSentinel(u8, "env", 0) catch return null;
     held[nh] = dz;
     nh += 1;
     argv[n] = dz.ptr;
     n += 1;
     for (args) |a| {
         if (n >= argv.len - 1) return null;
-        const z = alloc.dupeZ(u8, a) catch return null;
+        const z = alloc.dupeSentinel(u8, a, 0) catch return null;
         held[nh] = z;
         nh += 1;
         argv[n] = z.ptr;
@@ -1430,14 +1430,14 @@ fn execCaptureArgs(args: []const []const u8) ?[]u8 {
     var nh: usize = 0;
     var n: usize = 0;
     defer for (held[0..nh]) |h| alloc.free(h);
-    const dz = alloc.dupeZ(u8, "env") catch return null;
+    const dz = alloc.dupeSentinel(u8, "env", 0) catch return null;
     held[nh] = dz;
     nh += 1;
     argv[n] = dz.ptr;
     n += 1;
     for (args) |a| {
         if (n >= argv.len - 1) return null;
-        const z = alloc.dupeZ(u8, a) catch return null;
+        const z = alloc.dupeSentinel(u8, a, 0) catch return null;
         held[nh] = z;
         nh += 1;
         argv[n] = z.ptr;
@@ -1802,7 +1802,7 @@ fn soloMaxTurns(io: std.Io) usize {
 /// capture (bounded read), return {code, out}. No session host involved.
 fn runCommandLocal(command: []const u8) ?RunResult {
     var argv = [_:null]?[*:0]const u8{ "env", "sh", "-c", undefined, null };
-    const cz = alloc.dupeZ(u8, command) catch return null;
+    const cz = alloc.dupeSentinel(u8, command, 0) catch return null;
     defer alloc.free(cz);
     argv[3] = cz.ptr;
     var fds: [2]i32 = undefined;
@@ -1831,7 +1831,7 @@ fn runCommandLocal(command: []const u8) ?RunResult {
     }
     _ = linux.close(fds[0]);
     var status: u32 = 0;
-    _ = linux.waitpid(@intCast(pid), &status, 0);
+    _ = linux.waitpid(@intCast(pid), @ptrCast(&status), 0);
     const code: i64 = if ((status & 0x7f) != 0) 128 else @intCast((status >> 8) & 0xff);
     return .{ .code = code, .out = buf.toOwnedSlice(alloc) catch dupe("") };
 }

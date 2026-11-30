@@ -94,7 +94,7 @@ fn makeTempFile() !i32 {
     var name: [64]u8 = undefined;
     var attempt: u8 = 0;
     while (true) {
-        const path = std.fmt.bufPrintZ(&name, "/tmp/zish_para_{x}", .{rngNext()}) catch return error.NameTooLong;
+        const path = std.fmt.bufPrintSentinel(&name, "/tmp/zish_para_{x}", .{rngNext()}, 0) catch return error.NameTooLong;
         const flags = linux.O{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true };
         const rc = linux.open(path.ptr, flags, 0o600);
         if (!failed(rc)) {
@@ -142,15 +142,15 @@ fn buildArgv(
                     i += 1;
                 }
             }
-            try out.append(arena, try arena.dupeZ(u8, acc.items));
+            try out.append(arena, try arena.dupeSentinel(u8, acc.items, 0));
         } else {
-            try out.append(arena, try arena.dupeZ(u8, tok));
+            try out.append(arena, try arena.dupeSentinel(u8, tok, 0));
         }
     }
     // No {} placeholder: append the batch (xargs behaviour). With {} and a
     // single-item chunk it was already substituted above.
     if (!saw_item_brace) {
-        for (chunk) |it| try out.append(arena, try arena.dupeZ(u8, it));
+        for (chunk) |it| try out.append(arena, try arena.dupeSentinel(u8, it, 0));
     }
     try out.append(arena, null);
     const slice = try out.toOwnedSlice(arena);
@@ -287,7 +287,7 @@ fn runAll(alloc: std.mem.Allocator, template: []const []const u8, items: []const
             active += 1;
         }
         var status: u32 = 0;
-        const wrc = linux.waitpid(-1, &status, 0);
+        const wrc = linux.waitpid(-1, @ptrCast(&status), 0);
         if (failed(wrc)) break;
         const wpid: i32 = @intCast(@as(isize, @bitCast(wrc)));
         for (jobs[0..launched]) |*j| {

@@ -62,7 +62,7 @@ var global_shell: @TypeOf(@as(?*Shell, null)) = null;
 pub const TrapTable = struct {
     // trap commands indexed by signal number (0=EXIT, 1=HUP, 2=INT, etc.)
     // null = default behavior, empty string = ignore, other = command to run
-    handlers: [32]?[]const u8 = [_]?[]const u8{null} ** 32,
+    handlers: [32]?[]const u8 = @splat(null),
     allocator: ?std.mem.Allocator = null,
 
     pub const Signal = enum(u8) {
@@ -110,7 +110,7 @@ pub const TrapTable = struct {
             // strip SIG prefix if present
             const sig_name = if (std.mem.startsWith(u8, upper, "SIG")) upper[3..] else upper;
 
-            inline for (std.meta.fields(Signal)) |field| {
+            inline for (@import("compat.zig").enumFields(Signal)) |field| {
                 if (std.mem.eql(u8, sig_name, field.name)) {
                     return @enumFromInt(field.value);
                 }
@@ -176,7 +176,7 @@ pub const GhostState = struct {
     buf: [512]u8 = undefined,
     len: usize = 0,
     candidates: [8][512]u8 = undefined,
-    candidate_lens: [8]usize = [_]usize{0} ** 8,
+    candidate_lens: [8]usize = @splat(0),
     candidate_count: u8 = 0,
     candidate_idx: u8 = 0,
 };
@@ -250,8 +250,8 @@ exec_in_place_node: ?*const ast.AstNode = null,
 loop_break: u32 = 0,
 loop_continue: u32 = 0,
 // process substitution tracking
-proc_subst_pids: [16]posix.pid_t = [_]posix.pid_t{0} ** 16,
-proc_subst_fds: [16]posix.fd_t = [_]posix.fd_t{-1} ** 16,
+proc_subst_pids: [16]posix.pid_t = @splat(0),
+proc_subst_fds: [16]posix.fd_t = @splat(-1),
 proc_subst_count: usize = 0,
 // job control
 job_table: jobs.JobTable,
@@ -1239,7 +1239,7 @@ pub fn preservePartialLine(self: *Shell) void {
     if (w < 2) return;
     const fd = posix.STDERR_FILENO;
     _ = posix.write(fd, "\x1b[7m%\x1b[27m") catch return;
-    const spaces = " " ** 256;
+    const spaces = &@as([256]u8, @splat(' '));
     var left = w - 1; // must fill the row exactly, whatever the width
     while (left > 0) {
         const n = posix.write(fd, spaces[0..@min(left, spaces.len)]) catch return;
@@ -1663,7 +1663,7 @@ pub const ExpandResult = struct {
 /// Expand variables without allocation when possible
 // Expansion character lookup table
 const expansion_char_table: [256]bool = blk: {
-    var table = [_]bool{false} ** 256;
+    var table: [256]bool = @splat(false);
     table['$'] = true;
     table['`'] = true;
     // Escaped-literal sentinels (from the lexer) must not take the no-op fast path;

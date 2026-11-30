@@ -22,6 +22,9 @@ pub fn main(init: std.process.Init) void {
         std.debug.print("zish: cannot read arguments\n", .{});
         std.process.exit(1);
     };
+    // Paths that return from main (--help, --version) reach the allocator's
+    // leak check, which reports anything still held.
+    defer allocator.free(argv);
 
     const res = cli.parse(&params, argv) catch |err| {
         var eb: [256]u8 = undefined;
@@ -160,7 +163,7 @@ pub fn main(init: std.process.Init) void {
                 &jbuf,
                 "{{\"version\":\"{s}\",\"build\":\"{s}\",\"protocol\":{d}," ++
                     "\"features\":[\"feats\",\"sessions\",\"usage\",\"sandbox\",\"trace\"]}}\n",
-                .{ build.version, @tagName(builtin.mode), session.PROTO },
+                .{ build.version, modeName(), session.PROTO },
             ) catch "{\"version\":\"unknown\"}\n";
             compat.writeAll(.stdout(), json) catch {};
             return;
@@ -171,7 +174,7 @@ pub fn main(init: std.process.Init) void {
         // clean abort. Anyone filing a bug — or deciding whether to let an
         // agent drive this — needs to know which one they are running.
         var vbuf: [96]u8 = undefined;
-        const line = std.fmt.bufPrint(&vbuf, "zish {s} ({s})\n", .{ build.version, @tagName(builtin.mode) }) catch "zish\n";
+        const line = std.fmt.bufPrint(&vbuf, "zish {s} ({s})\n", .{ build.version, modeName() }) catch "zish\n";
         compat.writeAll(.stdout(), line) catch {};
         return;
     }
@@ -254,6 +257,18 @@ pub fn main(init: std.process.Init) void {
             std.process.exit(1);
         };
     }
+}
+
+/// The build mode as `--version` has always printed it (ReleaseSafe, ...).
+/// Zig 0.17 renamed the enum tags to lowercase; harnesses and bug reports
+/// read this string, so it keeps its old spelling.
+fn modeName() []const u8 {
+    return switch (builtin.mode) {
+        .debug => "Debug",
+        .safe => "ReleaseSafe",
+        .fast => "ReleaseFast",
+        .small => "ReleaseSmall",
+    };
 }
 
 const params = [_]cli.Flag{

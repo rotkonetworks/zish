@@ -210,7 +210,7 @@ fn expandProcessSubst(shell: *Shell, arg: []const u8) !?[:0]const u8 {
         compat.posix.close(pipe_fds[1]);
 
         // run command using /bin/sh for simplicity and safety
-        const cmd_z = shell.allocator.dupeZ(u8, cmd) catch compat.posix.exit(1);
+        const cmd_z = shell.allocator.dupeSentinel(u8, cmd, 0) catch compat.posix.exit(1);
         const argv = [_:null]?[*:0]const u8{ "/bin/sh", "-c", cmd_z.ptr, null };
         compat.posix.execvpeZ("/bin/sh", &argv, @ptrCast(std.c.environ)) catch {};
         compat.posix.exit(127);
@@ -235,7 +235,7 @@ fn expandProcessSubst(shell: *Shell, arg: []const u8) !?[:0]const u8 {
     // return /dev/fd/N path
     var buf: [32]u8 = undefined;
     const path = std.fmt.bufPrint(&buf, "/dev/fd/{d}", .{fd}) catch return null;
-    return try shell.allocator.dupeZ(u8, path);
+    return try shell.allocator.dupeSentinel(u8, path, 0);
 }
 
 // Build environment array merging system env with shell variables
@@ -1081,7 +1081,7 @@ pub fn evaluateCommand(shell: *Shell, node: *const ast.AstNode) !u8 {
         expanded_args.deinit(shell.allocator);
     }
 
-    try expanded_args.append(shell.allocator, try shell.allocator.dupeZ(u8, cmd_name));
+    try expanded_args.append(shell.allocator, try shell.allocator.dupeSentinel(u8, cmd_name, 0));
 
     // Scratch list reused per argument by the shared expansion pipeline.
     var fields: std.ArrayList([]const u8) = .empty;
@@ -1095,7 +1095,7 @@ pub fn evaluateCommand(shell: *Shell, node: *const ast.AstNode) !u8 {
         var iter = std.mem.splitScalar(u8, alias_extra_args, ' ');
         while (iter.next()) |arg| {
             if (arg.len > 0) {
-                try expanded_args.append(shell.allocator, try shell.allocator.dupeZ(u8, arg));
+                try expanded_args.append(shell.allocator, try shell.allocator.dupeSentinel(u8, arg, 0));
             }
         }
     }
@@ -1105,7 +1105,7 @@ pub fn evaluateCommand(shell: *Shell, node: *const ast.AstNode) !u8 {
 
         // Skip all expansion for single-quoted strings
         if (arg_node.node_type == .string) {
-            try expanded_args.append(shell.allocator, try shell.allocator.dupeZ(u8, arg));
+            try expanded_args.append(shell.allocator, try shell.allocator.dupeSentinel(u8, arg, 0));
             continue;
         }
 
@@ -1120,7 +1120,7 @@ pub fn evaluateCommand(shell: *Shell, node: *const ast.AstNode) !u8 {
                     var nb: [16]u8 = undefined;
                     const ns = std.fmt.bufPrint(&nb, "{d}", .{i}) catch break;
                     const v = shell.variables.get(ns) orelse "";
-                    try expanded_args.append(shell.allocator, try shell.allocator.dupeZ(u8, v));
+                    try expanded_args.append(shell.allocator, try shell.allocator.dupeSentinel(u8, v, 0));
                 }
                 continue;
             }
@@ -1134,12 +1134,12 @@ pub fn evaluateCommand(shell: *Shell, node: *const ast.AstNode) !u8 {
                 for (fields.items) |f| shell.allocator.free(f);
                 fields.clearRetainingCapacity();
                 try expandQuotedFields(shell, arg, &fields);
-                for (fields.items) |f| try expanded_args.append(shell.allocator, try shell.allocator.dupeZ(u8, f));
+                for (fields.items) |f| try expanded_args.append(shell.allocator, try shell.allocator.dupeSentinel(u8, f, 0));
                 continue;
             }
             const var_expanded_result = try shell.expandVariablesNoTildeZ(arg);
             defer var_expanded_result.deinit(shell.allocator);
-            try expanded_args.append(shell.allocator, try shell.allocator.dupeZ(u8, var_expanded_result.slice));
+            try expanded_args.append(shell.allocator, try shell.allocator.dupeSentinel(u8, var_expanded_result.slice, 0));
             continue;
         }
 
@@ -1155,7 +1155,7 @@ pub fn evaluateCommand(shell: *Shell, node: *const ast.AstNode) !u8 {
         fields.clearRetainingCapacity();
         try expandUnquotedWordInto(shell, arg, &fields);
         for (fields.items) |field| {
-            try expanded_args.append(shell.allocator, try shell.allocator.dupeZ(u8, field));
+            try expanded_args.append(shell.allocator, try shell.allocator.dupeSentinel(u8, field, 0));
         }
     }
 
@@ -1391,7 +1391,7 @@ pub fn evaluateCommand(shell: *Shell, node: *const ast.AstNode) !u8 {
     if (shell.lookupCommand(cmd_name)) |full_path| {
         // dupe first; only free the original and replace on success
         // (freeing first would leave items[0] dangling for the cleanup defer)
-        if (shell.allocator.dupeZ(u8, full_path)) |duped| {
+        if (shell.allocator.dupeSentinel(u8, full_path, 0)) |duped| {
             shell.allocator.free(expanded_args.items[0]);
             expanded_args.items[0] = duped;
         } else |_| {
@@ -4344,7 +4344,7 @@ fn appendQuotedArrayFields(shell: *Shell, name: []const u8, out: *std.ArrayList(
     var i: usize = 0;
     while (i < len) : (i += 1) {
         const elem = shell.getArrayElement(name, i) orelse "";
-        try out.append(shell.allocator, try shell.allocator.dupeZ(u8, elem));
+        try out.append(shell.allocator, try shell.allocator.dupeSentinel(u8, elem, 0));
     }
 }
 
@@ -4883,9 +4883,9 @@ fn featDepsPrint(shell: *Shell, content: []const u8) !u8 {
 fn featStrippedEnv(alloc: std.mem.Allocator, tier_dir: []const u8) ?[*:null]const ?[*:0]const u8 {
     const home = compat.getEnvVarOwned(alloc, "HOME") catch return null;
     const home_s = std.fmt.allocPrint(alloc, "HOME={s}", .{home}) catch return null;
-    const home_env = alloc.dupeZ(u8, home_s) catch return null;
+    const home_env = alloc.dupeSentinel(u8, home_s, 0) catch return null;
     const path_s = std.fmt.allocPrint(alloc, "PATH={s}/bin:/usr/local/bin:/usr/bin:/bin", .{tier_dir}) catch return null;
-    const path_env = alloc.dupeZ(u8, path_s) catch return null;
+    const path_env = alloc.dupeSentinel(u8, path_s, 0) catch return null;
 
     const envp = alloc.alloc(?[*:0]const u8, 3) catch return null;
     envp[0] = home_env.ptr;
@@ -4901,12 +4901,12 @@ fn featExec(shell: *Shell, tier: FeatTier, bin_path: []const u8, sub_args: []con
     var held: std.ArrayList([:0]u8) = .empty;
     defer held.deinit(shell.allocator);
 
-    const argv0 = try shell.allocator.dupeZ(u8, bin_path);
+    const argv0 = try shell.allocator.dupeSentinel(u8, bin_path, 0);
     try held.append(shell.allocator, argv0);
     argv[0] = argv0.ptr;
     var n: usize = 1;
     for (sub_args) |a| {
-        const dz = try shell.allocator.dupeZ(u8, a);
+        const dz = try shell.allocator.dupeSentinel(u8, a, 0);
         try held.append(shell.allocator, dz);
         argv[n] = dz.ptr;
         n += 1;

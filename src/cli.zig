@@ -50,9 +50,9 @@ pub const max_flags = 32;
 
 pub const Result = struct {
     /// Parallel to the spec: set[i] is true when flags[i] appeared.
-    set: [max_flags]bool = [_]bool{false} ** max_flags,
+    set: [max_flags]bool = @splat(false),
     /// Parallel to the spec: values[i] is the value for a takes_value flag.
-    values: [max_flags]?[]const u8 = [_]?[]const u8{null} ** max_flags,
+    values: [max_flags]?[]const u8 = @splat(null),
     /// Contiguous tail of argv after option parsing stopped. Borrowed.
     positionals: []const []const u8 = &.{},
     /// The argument that caused the error, for a useful message.

@@ -493,7 +493,7 @@ pub const History = struct {
             header.instance = self.log_writer.instance_id;
             header.sequence = seq;
             header.timestamp = entry.timestamp;
-            header.padding = [_]u8{0} ** 6;
+            header.padding = @splat(0);
 
             // AAD from metadata fields (shared owner: EntryHeader.aad())
             const aad_buf = header.aad();

@@ -1510,7 +1510,7 @@ pub const Lexer = struct {
 
 // Operator check using lookup table - faster than switch for hot path
 const operator_table: [256]bool = blk: {
-    var table = [_]bool{false} ** 256;
+    var table: [256]bool = @splat(false);
     for ([_]u8{ ' ', '\t', '\n', '|', '&', ';', '(', ')', '<', '>', '{', '}' }) |c| {
         table[c] = true;
     }

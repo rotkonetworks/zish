@@ -28,7 +28,7 @@ pub const CompletionState = struct {
 
     pub fn init() CompletionState {
         return .{
-            .matches = std.ArrayList([]const u8){ .items = &.{}, .capacity = 0 },
+            .matches = std.ArrayList([]const u8).empty,
         };
     }
 
@@ -120,7 +120,7 @@ pub fn extractWordAtCursor(cmd: []const u8, cursor: usize) ?WordResult {
 fn escapeForShell(allocator: std.mem.Allocator, input: []const u8) ![]const u8 {
     // O(1) lookup table for chars needing escape (comptime generated)
     const escape_table: [256]bool = comptime blk: {
-        var table = [_]bool{false} ** 256;
+        var table: [256]bool = @splat(false);
         // space, tab, newline, carriage return
         for (" \t\n\r") |c| table[c] = true;
         // quotes and backslash
@@ -2982,7 +2982,7 @@ pub fn updateGhostText(self: *Shell) void {
     const now_ts: u32 = @intCast(@min(@as(u64, @intCast(compat.timestamp())), std.math.maxInt(u32)));
 
     const MAX_CANDIDATES = 8;
-    var cand_scores: [MAX_CANDIDATES]f32 = [_]f32{0} ** MAX_CANDIDATES;
+    var cand_scores: [MAX_CANDIDATES]f32 = @splat(0);
     var cand_idxs: [MAX_CANDIDATES]usize = undefined;
     var cand_count: u8 = 0;
 

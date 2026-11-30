@@ -177,7 +177,7 @@ test "validName accepts feat names, rejects path escapes" {
     try std.testing.expect(!validName("a/b"));
     try std.testing.expect(!validName(".hidden"));
     try std.testing.expect(!validName("UPPER"));
-    try std.testing.expect(!validName("a" ** 33));
+    try std.testing.expect(!validName(&@as([33]u8, @splat('a'))));
 }
 
 test "manifestField extracts quoted values only" {
@@ -251,7 +251,7 @@ fn execStatus(init: std.process.Init, argv: [*:null]const ?[*:0]const u8) u8 {
         linux.exit(127);
     }
     var status: u32 = 0;
-    _ = linux.waitpid(@intCast(pid), &status, 0);
+    _ = linux.waitpid(@intCast(pid), @ptrCast(&status), 0);
     if ((status & 0x7f) != 0) return 255;
     return @truncate((status >> 8) & 0xff);
 }
@@ -271,7 +271,7 @@ fn execSelf(init: std.process.Init, argv: [*:null]const ?[*:0]const u8) u8 {
         linux.exit(127);
     }
     var status: u32 = 0;
-    _ = linux.waitpid(@intCast(pid), &status, 0);
+    _ = linux.waitpid(@intCast(pid), @ptrCast(&status), 0);
     if ((status & 0x7f) != 0) return 255;
     return @truncate((status >> 8) & 0xff);
 }
@@ -377,7 +377,7 @@ fn execCapture(init: std.process.Init, argv: [*:null]const ?[*:0]const u8) ?[]u8
     }
     _ = linux.close(fds[0]);
     var status: u32 = 0;
-    _ = linux.waitpid(@intCast(pid), &status, 0);
+    _ = linux.waitpid(@intCast(pid), @ptrCast(&status), 0);
     if ((status & 0x7f) != 0 or ((status >> 8) & 0xff) != 0) return null;
     return buf.toOwnedSlice(alloc) catch null;
 }
@@ -654,7 +654,7 @@ fn execCaptureStdin(init: std.process.Init, argv: [*:null]const ?[*:0]const u8, 
     }
     _ = linux.close(fds[0]);
     var status: u32 = 0;
-    while (linux.errno(linux.waitpid(pid, &status, 0)) == .INTR) {}
+    while (linux.errno(linux.waitpid(pid, @ptrCast(&status), 0)) == .INTR) {}
     if (!linux.W.IFEXITED(status) or linux.W.EXITSTATUS(status) != 0) return null;
     return buf.toOwnedSlice(alloc) catch null;
 }
@@ -757,13 +757,13 @@ fn jevScreen(init: std.process.Init, root: []const u8, dest: []const u8, sha: []
     if (nchunks == 0) return .unavailable;
 
     // argv: env jevx -x RUBRIC -s STATE [--mock M]
-    const sz = ar.dupeZ(u8, state.items) catch return .unavailable;
-    const jz = ar.dupeZ(u8, jevx_bin) catch return .unavailable;
-    const rz = ar.dupeZ(u8, rubric) catch return .unavailable;
+    const sz = ar.dupeSentinel(u8, state.items, 0) catch return .unavailable;
+    const jz = ar.dupeSentinel(u8, jevx_bin, 0) catch return .unavailable;
+    const rz = ar.dupeSentinel(u8, rubric, 0) catch return .unavailable;
     var argv: [9]?[*:0]const u8 = .{ "env", jz.ptr, "-x", rz.ptr, "-s", sz.ptr, null, null, null };
     if (feat.env(ar, init.io, "ZISH_JEV_MOCK")) |m| {
         argv[6] = "--mock";
-        argv[7] = (ar.dupeZ(u8, m) catch return .unavailable).ptr;
+        argv[7] = (ar.dupeSentinel(u8, m, 0) catch return .unavailable).ptr;
     }
     const out = execCaptureStdin(init, argv[0..8 :null], chunks.items) orelse {
         print("gf: jev screen did not run (jevx failed: key? network?); trying the agent judge\n", .{});
@@ -849,7 +849,7 @@ fn reviewInstalled(init: std.process.Init, root: []const u8, dest: []const u8, n
     var n: usize = 0;
     const push = struct {
         fn z(s: []const u8, held_: [][]u8, nheld_: *usize) ?[*:0]const u8 {
-            const dz = alloc.dupeZ(u8, s) catch return null;
+            const dz = alloc.dupeSentinel(u8, s, 0) catch return null;
             held_[nheld_.*] = dz;
             nheld_.* += 1;
             return dz.ptr;
@@ -1060,7 +1060,7 @@ fn buildSource(init: std.process.Init, tmp: []const u8, lang: []const u8, src_fi
     const sp = toZ(&sz, src_path) orelse return "path too long";
     const op = toZ(&oz, out_path) orelse return "path too long";
     var emit_buf: [4096]u8 = undefined;
-    const emit = std.fmt.bufPrintZ(&emit_buf, "-femit-bin={s}", .{out_path}) catch return "path too long";
+    const emit = std.fmt.bufPrintSentinel(&emit_buf, "-femit-bin={s}", .{out_path}, 0) catch return "path too long";
 
     var st: u8 = 255;
     if (std.mem.eql(u8, lang, "c")) {

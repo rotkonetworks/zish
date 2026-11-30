@@ -52,7 +52,7 @@ case "$os" in
 There are no prebuilt macOS binaries yet: zish builds and passes a basic smoke
 test on macOS, but interactive job control is untested there.
 
-Install Zig 0.16 and re-run:
+Install Zig 0.17 and re-run:
   brew install zig
   sh install.sh"
         fi

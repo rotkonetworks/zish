@@ -358,7 +358,7 @@ fn exec(args: []const []const u8, opts: ExecOpts) ?ExecResult {
     var n: usize = 0;
     const push = struct {
         fn z(s: []const u8, h: [][]u8, nhp: *usize, av: []?[*:0]const u8, np: *usize) bool {
-            const dz = alloc.dupeZ(u8, s) catch return false;
+            const dz = alloc.dupeSentinel(u8, s, 0) catch return false;
             h[nhp.*] = dz;
             nhp.* += 1;
             av[np.*] = dz.ptr;
@@ -423,7 +423,7 @@ fn exec(args: []const []const u8, opts: ExecOpts) ?ExecResult {
     const data = slurp(fds[0], MAX_OUT);
     _ = linux.close(fds[0]);
     var status: u32 = 0;
-    _ = linux.waitpid(@intCast(pid), &status, 0);
+    _ = linux.waitpid(@intCast(pid), @ptrCast(&status), 0);
     const code: u8 = if ((status & 0x7f) != 0) 128 else @intCast((status >> 8) & 0xff);
     return .{ .out = data, .code = code };
 }
@@ -608,7 +608,7 @@ fn spawnAgentToFile(io: std.Io, bin: []const u8, prompt: []const u8, out_path: [
     var n: usize = 0;
     const push = struct {
         fn z(s: []const u8, h: [][]u8, nhp: *usize, av: []?[*:0]const u8, np: *usize) bool {
-            const dz = alloc.dupeZ(u8, s) catch return false;
+            const dz = alloc.dupeSentinel(u8, s, 0) catch return false;
             h[nhp.*] = dz;
             nhp.* += 1;
             av[np.*] = dz.ptr;
@@ -677,13 +677,13 @@ fn spawnAgentToFile(io: std.Io, bin: []const u8, prompt: []const u8, out_path: [
 /// their true finish times as they complete, not clustered at collect.
 fn waitAny() i32 {
     var status: u32 = 0;
-    const r: isize = @bitCast(linux.waitpid(-1, &status, 0));
+    const r: isize = @bitCast(linux.waitpid(-1, @ptrCast(&status), 0));
     return if (r < 0) -1 else @intCast(r);
 }
 
 fn reap(cpid: i32) void {
     var status: u32 = 0;
-    _ = linux.waitpid(cpid, &status, 0);
+    _ = linux.waitpid(cpid, @ptrCast(&status), 0);
 }
 
 // ---------------------------------------------------------------------------

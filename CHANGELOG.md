@@ -1,5 +1,13 @@
 # changelog
 
+## v0.26.1
+
+### changed
+- Built with Zig 0.17 (was 0.16). Arch's `zig` package is 0.17, so the AUR package builds again.
+
+### fixed
+- Terminal attributes are read and set with the kernel ioctls instead of libc: under Zig 0.17, `std.c.termios` no longer matches glibc's `struct termios`, and the interactive shell crashed at startup.
+
 ## v0.26.0
 
 ### fixed

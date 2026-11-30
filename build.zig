@@ -22,7 +22,7 @@ pub fn build(b: *std.Build) void {
 
     // Performance build options
     const enable_simd = b.option(bool, "simd", "Enable SIMD optimizations") orelse true;
-    const enable_lto = b.option(bool, "lto", "Enable Link Time Optimization") orelse (optimize != .Debug);
+    const enable_lto = b.option(bool, "lto", "Enable Link Time Optimization") orelse (optimize != .debug);
     const profile_guided = b.option(bool, "pgo", "Enable Profile Guided Optimization") orelse false;
     // Strip debug symbols. Off by default so local/dev builds stay debuggable;
     // release artifacts pass -Dstrip=true — release=safe's runtime checks are
@@ -54,12 +54,12 @@ pub fn build(b: *std.Build) void {
     });
 
     // Enable performance optimizations
-    if (enable_lto and optimize != .Debug) {
+    if (enable_lto and optimize != .debug) {
         exe.lto = .full;
     }
 
     // Add performance-focused compile flags
-    if (optimize == .ReleaseFast or optimize == .ReleaseSmall) {
+    if (optimize == .fast or optimize == .small) {
         // Performance optimizations are enabled through -Doptimize=ReleaseFast
         // Additional target-specific optimizations can be added here as needed
     }
@@ -68,7 +68,7 @@ pub fn build(b: *std.Build) void {
     const build_options = b.addOptions();
     build_options.addOption(bool, "enable_simd", enable_simd);
     build_options.addOption(bool, "profile_guided", profile_guided);
-    build_options.addOption(bool, "release_build", optimize != .Debug);
+    build_options.addOption(bool, "release_build", optimize != .debug);
 
     exe.root_module.addOptions("build_options", build_options);
 
@@ -201,9 +201,7 @@ pub fn build(b: *std.Build) void {
 
     run_cmd.step.dependOn(b.getInstallStep());
 
-    if (b.args) |args| {
-        run_cmd.addArgs(args);
-    }
+    run_cmd.addPassthruArgs();
 
     const mod_tests = b.addTest(.{
         .root_module = mod,
