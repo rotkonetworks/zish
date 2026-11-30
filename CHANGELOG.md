@@ -1,6 +1,6 @@
 # changelog
 
-## unreleased
+## v0.26.0
 
 ### fixed
 - `-c` is a flag and the command is the first operand, so `zish -c -l CMD` and `zish -lc CMD` work as in bash (#9). `--profile` directly after the command string is refused.
