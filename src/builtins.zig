@@ -111,6 +111,7 @@ pub const table = [_]Builtin{
     .{ .name = "declare", .run = withArgs(local) },
     .{ .name = "readonly", .run = withArgs(readonly) },
     .{ .name = "set", .run = withArgs(set) },
+    .{ .name = "shopt", .run = withArgs(shopt) },
     .{ .name = "shift", .run = withArgs(shift) },
     .{ .name = "getopts", .run = withArgs(getopts) },
 
@@ -404,18 +405,40 @@ fn writeEscaped(shell: *Shell, s: []const u8) !bool {
     return false;
 }
 
-fn printf(shell: *Shell, argv: []const []const u8) !u8 {
+fn printf(shell: *Shell, argv_in: []const []const u8) !u8 {
+    // `-v NAME` assigns the output to NAME instead of printing it (bash).
+    var argv = argv_in;
+    var var_name: ?[]const u8 = null;
+    if (argv.len >= 3 and std.mem.eql(u8, argv[1], "-v")) {
+        const name = argv[2];
+        const valid = name.len > 0 and (std.ascii.isAlphabetic(name[0]) or name[0] == '_') and for (name) |c| {
+            if (!std.ascii.isAlphanumeric(c) and c != '_') break false;
+        } else true;
+        if (!valid) {
+            try shell.stderr().print("printf: `{s}': not a valid identifier\n", .{name});
+            return 2;
+        }
+        var_name = name;
+        argv = argv[2..]; // argv[0] stays a name slot
+    }
     // `--` ends options: `printf -- "$fmt" args` must use "$fmt" as the
     // format, not print a literal `--`. Drop it; args[0] stays the name slot.
     const args = if (argv.len >= 2 and std.mem.eql(u8, argv[1], "--")) argv[1..] else argv;
     if (args.len < 2) {
-        try shell.stdout().writeAll("printf: usage: printf format [arguments]\n");
-        return 1;
+        try shell.stderr().writeAll("printf: usage: printf [-v var] format [arguments]\n");
+        return 2;
     }
 
+    var captured: std.Io.Writer.Allocating = .init(shell.allocator);
+    defer captured.deinit();
+    const status = try printfTo(if (var_name != null) &captured.writer else shell.stdout(), args);
+    if (var_name) |name| try setVar(shell, name, captured.written());
+    return status;
+}
+
+fn printfTo(writer: *std.Io.Writer, args: []const []const u8) !u8 {
     const format = args[1];
     var arg_idx: usize = 2;
-    const writer = shell.stdout();
 
     // POSIX: the format is reused as often as necessary to consume all the
     // arguments (`printf '%s\n' a b c` prints three lines). Repeat until every
@@ -1755,6 +1778,79 @@ fn typeCmd(shell: *Shell, args: []const []const u8) !u8 {
         ret = 1;
     }
     return ret;
+}
+
+/// shopt [-s|-u] [-q] [-p] [name...]. Only options zish implements are
+/// accepted; anything else is an error rather than a silent no-op, so a
+/// script never believes it got behaviour it did not. `extglob` can be turned
+/// off (zish has no extended globs) but not on.
+fn shopt(shell: *Shell, args: []const []const u8) !u8 {
+    const Opt = struct { name: []const u8, ptr: ?*bool };
+    const opts = [_]Opt{
+        .{ .name = "expand_aliases", .ptr = &shell.expand_aliases },
+        .{ .name = "extglob", .ptr = null },
+        .{ .name = "nullglob", .ptr = &shell.opt_nullglob },
+    };
+    var set_mode: ?bool = null;
+    var quiet = false;
+    var print_cmd = false;
+    var i: usize = 1;
+    while (i < args.len and args[i].len > 1 and args[i][0] == '-') : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--")) {
+            i += 1;
+            break;
+        }
+        for (args[i][1..]) |f| switch (f) {
+            's' => set_mode = true,
+            'u' => set_mode = false,
+            'q' => quiet = true,
+            'p' => print_cmd = true,
+            else => {
+                try shell.stderr().print("shopt: -{c}: invalid option\nshopt: usage: shopt [-pqsu] [optname ...]\n", .{f});
+                return 2;
+            },
+        };
+    }
+    const names = args[i..];
+
+    var status: u8 = 0;
+    for (opts) |o| {
+        // with names given, only those; without, every option
+        var wanted = names.len == 0;
+        for (names) |n| {
+            if (std.mem.eql(u8, n, o.name)) wanted = true;
+        }
+        if (!wanted) continue;
+        const on = if (o.ptr) |p| p.* else false;
+        if (set_mode) |want| {
+            if (names.len == 0) continue;
+            if (o.ptr) |p| {
+                p.* = want;
+            } else if (want) {
+                try shell.stderr().print("shopt: {s}: not supported by zish\n", .{o.name});
+                status = 1;
+            }
+            continue;
+        }
+        if (!on and names.len > 0) status = 1;
+        if (quiet) continue;
+        if (print_cmd) {
+            try shell.stdout().print("shopt {s} {s}\n", .{ if (on) "-s" else "-u", o.name });
+        } else {
+            try shell.stdout().print("{s:<20}\t{s}\n", .{ o.name, if (on) "on" else "off" });
+        }
+    }
+    for (names) |n| {
+        var known = false;
+        for (opts) |o| {
+            if (std.mem.eql(u8, n, o.name)) known = true;
+        }
+        if (!known) {
+            try shell.stderr().print("shopt: {s}: invalid shell option name\n", .{n});
+            status = 1;
+        }
+    }
+    return status;
 }
 
 fn hash(shell: *Shell, args: []const []const u8) !u8 {

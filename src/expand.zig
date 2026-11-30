@@ -20,9 +20,15 @@ const arith = @import("arith.zig");
 const paramexp = @import("paramexp.zig");
 const lexer = @import("lexer.zig");
 
-/// Append the positional parameters ($1, $2, ...) joined by a single space.
-/// Used for unquoted $@ and $*; the count is tracked in the "#" variable.
-fn appendPositionalParams(sh: *Shell, result: *std.ArrayList(u8)) !void {
+/// Append the positional parameters ($1, $2, ...) joined for `which`:
+/// $@ joins with a space; $* joins with the first character of IFS (a space
+/// when IFS is unset, nothing when IFS is empty), as bash does for "$*".
+/// The count is tracked in the "#" variable.
+fn appendPositionalParams(sh: *Shell, result: *std.ArrayList(u8), which: u8) !void {
+    const sep: ?u8 = if (which == '@') ' ' else if (sh.variables.get("IFS")) |ifs|
+        (if (ifs.len > 0) ifs[0] else null)
+    else
+        ' ';
     const count_str = sh.variables.get("#") orelse return;
     const count = std.fmt.parseInt(usize, count_str, 10) catch return;
     var idx: usize = 1;
@@ -30,9 +36,133 @@ fn appendPositionalParams(sh: *Shell, result: *std.ArrayList(u8)) !void {
         var num_buf: [16]u8 = undefined;
         const num_str = std.fmt.bufPrint(&num_buf, "{d}", .{idx}) catch continue;
         if (sh.variables.get(num_str)) |val| {
-            if (idx > 1) try result.append(sh.allocator, ' ');
+            if (idx > 1) if (sep) |c| try result.append(sh.allocator, c);
             try result.appendSlice(sh.allocator, val);
         }
+    }
+}
+
+/// Index just past the expansion that starts with '$' (or '`') at `at`.
+/// Balanced over nested ${...}, $(...), quotes and backslashes.
+pub fn expansionEnd(text: []const u8, at: usize) usize {
+    if (text[at] == '`') {
+        var j = at + 1;
+        while (j < text.len) : (j += 1) {
+            if (text[j] == '\\') {
+                j += 1;
+            } else if (text[j] == '`') return j + 1;
+        }
+        return text.len;
+    }
+    if (at + 1 >= text.len) return at + 1;
+    const open = text[at + 1];
+    if (open == '{' or open == '(') {
+        const close: u8 = if (open == '{') '}' else ')';
+        var depth: usize = 1;
+        var j = at + 2;
+        while (j < text.len) : (j += 1) {
+            switch (text[j]) {
+                '\\' => j += 1,
+                '\'' => {
+                    // single quotes are literal-to-the-next-quote in both forms
+                    if (std.mem.indexOfScalarPos(u8, text, j + 1, '\'')) |q| j = q;
+                },
+                '"' => {
+                    var k = j + 1;
+                    while (k < text.len and text[k] != '"') : (k += 1) {
+                        if (text[k] == '\\') k += 1;
+                    }
+                    j = @min(k, text.len - 1);
+                },
+                '`' => j = expansionEnd(text, j) - 1,
+                else => |ch| {
+                    if (ch == open) depth += 1;
+                    if (ch == close) {
+                        depth -= 1;
+                        if (depth == 0) return j + 1;
+                    }
+                },
+            }
+        }
+        return text.len;
+    }
+    if (std.ascii.isAlphabetic(open) or open == '_') {
+        var j = at + 1;
+        while (j < text.len and (std.ascii.isAlphanumeric(text[j]) or text[j] == '_')) j += 1;
+        return j;
+    }
+    if (std.mem.indexOfScalar(u8, "@*#?$!-0123456789", open) != null) return at + 2;
+    return at + 1; // a lone '$' is literal
+}
+
+/// The operand of `${x#pat}`, `${x%pat}` or `${x/pat/rep}` after quote
+/// removal. As a pattern (`as_pattern`), quoted text is backslash-escaped so it
+/// matches literally while unquoted text and unquoted expansion results stay
+/// pattern characters: `${x%"*"}` strips a literal star, `${x%$p}` uses $p as
+/// a pattern. As a plain word (the replacement), quotes are only removed.
+/// Caller frees.
+fn operandWord(sh: *Shell, raw: []const u8, as_pattern: bool) anyerror![]u8 {
+    // Fast path: nothing to remove or expand.
+    if (std.mem.indexOfAny(u8, raw, "'\"\\$`") == null) return sh.allocator.dupe(u8, raw);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(sh.allocator);
+    var i: usize = 0;
+    while (i < raw.len) {
+        const c = raw[i];
+        if (c == '\'') {
+            const end = std.mem.indexOfScalarPos(u8, raw, i + 1, '\'') orelse raw.len;
+            try appendLit(sh, &out, raw[i + 1 .. end], as_pattern);
+            i = @min(end + 1, raw.len);
+        } else if (c == '"') {
+            // Body up to the closing quote, dq escapes undone; nested
+            // expansions copied whole and expanded below.
+            var body: std.ArrayList(u8) = .empty;
+            defer body.deinit(sh.allocator);
+            var k = i + 1;
+            while (k < raw.len and raw[k] != '"') {
+                if (raw[k] == '\\' and k + 1 < raw.len) {
+                    switch (raw[k + 1]) {
+                        '$' => try body.append(sh.allocator, lexer.LIT_DOLLAR),
+                        '`' => try body.append(sh.allocator, lexer.LIT_BACKTICK),
+                        '"', '\\' => try body.append(sh.allocator, raw[k + 1]),
+                        else => try body.appendSlice(sh.allocator, raw[k .. k + 2]),
+                    }
+                    k += 2;
+                } else if (raw[k] == '$' or raw[k] == '`') {
+                    const e = expansionEnd(raw, k);
+                    try body.appendSlice(sh.allocator, raw[k..e]);
+                    k = e;
+                } else {
+                    try body.append(sh.allocator, raw[k]);
+                    k += 1;
+                }
+            }
+            const v = try allocOpt(sh, body.items, false);
+            defer sh.allocator.free(v);
+            try appendLit(sh, &out, v, as_pattern);
+            i = @min(k + 1, raw.len);
+        } else if (c == '\\' and i + 1 < raw.len) {
+            // Already the matcher's escape form; as a word, just the char.
+            if (as_pattern) try out.appendSlice(sh.allocator, raw[i .. i + 2]) else try out.append(sh.allocator, raw[i + 1]);
+            i += 2;
+        } else if (c == '$' or c == '`') {
+            const e = expansionEnd(raw, i);
+            const v = try allocOpt(sh, raw[i..e], false);
+            defer sh.allocator.free(v);
+            try out.appendSlice(sh.allocator, v);
+            i = e;
+        } else {
+            try out.append(sh.allocator, c);
+            i += 1;
+        }
+    }
+    return out.toOwnedSlice(sh.allocator);
+}
+
+fn appendLit(sh: *Shell, out: *std.ArrayList(u8), text: []const u8, escape: bool) !void {
+    for (text) |c| {
+        if (escape and (c == '*' or c == '?' or c == '[' or c == ']' or c == '\\')) try out.append(sh.allocator, '\\');
+        try out.append(sh.allocator, c);
     }
 }
 
@@ -174,7 +304,7 @@ pub fn allocOpt(sh: *Shell, input: []const u8, expand_tilde: bool) ![]const u8 {
 
             // $@ and $* - all positional parameters joined with a space
             if (i < input.len and (input[i] == '@' or input[i] == '*')) {
-                try appendPositionalParams(sh, &result);
+                try appendPositionalParams(sh, &result, input[i]);
                 i += 1;
                 continue;
             }
@@ -243,18 +373,13 @@ pub fn allocOpt(sh: *Shell, input: []const u8, expand_tilde: bool) ![]const u8 {
                 i += 1; // skip (
                 const cmd_start = i;
 
-                // Find matching closing paren
-                var paren_count: u32 = 1;
-                while (i < input.len and paren_count > 0) {
-                    switch (input[i]) {
-                        '(' => paren_count += 1,
-                        ')' => paren_count -= 1,
-                        else => {},
-                    }
-                    if (paren_count > 0) i += 1;
-                }
+                // Find the matching ')' with the shared, quote-aware scanner
+                // (a quoted paren in the body is not a delimiter).
+                const end = expansionEnd(input, cmd_start - 2);
+                const closed = end <= input.len and end > cmd_start and input[end - 1] == ')';
+                if (closed) i = end - 1;
 
-                if (paren_count == 0) {
+                if (closed) {
                     const command = input[cmd_start..i];
                     i += 1; // consume )
 
@@ -370,10 +495,11 @@ pub fn allocOpt(sh: *Shell, input: []const u8, expand_tilde: bool) ![]const u8 {
 
                 // ${@} and ${*} - all positional parameters
                 if (i < input.len and (input[i] == '@' or input[i] == '*')) {
+                    const which = input[i];
                     i += 1;
                     if (i < input.len and input[i] == '}') {
                         i += 1;
-                        try appendPositionalParams(sh, &result);
+                        try appendPositionalParams(sh, &result, which);
                         continue;
                     }
                     // ${@:offset} / ${@:offset:len} - positional-parameter slice.
@@ -483,13 +609,9 @@ pub fn allocOpt(sh: *Shell, input: []const u8, expand_tilde: bool) ![]const u8 {
                     const raw_pattern = input[pattern_start..i];
                     if (i < input.len and input[i] == '}') i += 1;
 
-                    // The pattern may reference variables (${f#$PREFIX}).
-                    const pat_expanded = if (std.mem.indexOfScalar(u8, raw_pattern, '$') != null)
-                        allocOpt(sh, raw_pattern, false) catch null
-                    else
-                        null;
-                    defer if (pat_expanded) |p| sh.allocator.free(p);
-                    const pattern = pat_expanded orelse raw_pattern;
+                    // Quote removal, variables, literal quoted parts.
+                    const pattern = try operandWord(sh, raw_pattern, true);
+                    defer sh.allocator.free(pattern);
 
                     if (var_value) |v| {
                         const stripped = paramexp.stripPrefix(v, pattern, greedy);
@@ -506,13 +628,9 @@ pub fn allocOpt(sh: *Shell, input: []const u8, expand_tilde: bool) ![]const u8 {
                     const raw_pattern = input[pattern_start..i];
                     if (i < input.len and input[i] == '}') i += 1;
 
-                    // The pattern may reference variables (${f%$EXT}).
-                    const pat_expanded = if (std.mem.indexOfScalar(u8, raw_pattern, '$') != null)
-                        allocOpt(sh, raw_pattern, false) catch null
-                    else
-                        null;
-                    defer if (pat_expanded) |p| sh.allocator.free(p);
-                    const pattern = pat_expanded orelse raw_pattern;
+                    // Quote removal, variables, literal quoted parts.
+                    const pattern = try operandWord(sh, raw_pattern, true);
+                    defer sh.allocator.free(pattern);
 
                     if (var_value) |v| {
                         const stripped = paramexp.stripSuffix(v, pattern, greedy);
@@ -534,7 +652,10 @@ pub fn allocOpt(sh: *Shell, input: []const u8, expand_tilde: bool) ![]const u8 {
                     }
 
                     const pattern_start = i;
-                    while (i < input.len and input[i] != '/' and input[i] != '}') i += 1;
+                    while (i < input.len and input[i] != '/' and input[i] != '}') {
+                        // `\/` is a literal slash in the pattern, not the separator.
+                        i += if (input[i] == '\\' and i + 1 < input.len) 2 else 1;
+                    }
                     const pattern = input[pattern_start..i];
 
                     var replacement: []const u8 = "";
@@ -546,8 +667,12 @@ pub fn allocOpt(sh: *Shell, input: []const u8, expand_tilde: bool) ![]const u8 {
                     }
                     if (i < input.len and input[i] == '}') i += 1;
 
+                    const pat = try operandWord(sh, pattern, true);
+                    defer sh.allocator.free(pat);
+                    const rep = try operandWord(sh, replacement, false);
+                    defer sh.allocator.free(rep);
                     if (var_value) |v| {
-                        const replaced = try paramexp.patternReplaceAnchored(sh.allocator, v, pattern, replacement, replace_all, anchor);
+                        const replaced = try paramexp.patternReplaceAnchored(sh.allocator, v, pat, rep, replace_all, anchor);
                         defer sh.allocator.free(replaced);
                         try result.appendSlice(sh.allocator, replaced);
                     }

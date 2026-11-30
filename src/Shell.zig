@@ -217,6 +217,10 @@ opt_nounset: bool = false, // -u: error on undefined variable
 opt_xtrace: bool = false, // -x: print commands before execution
 opt_pipefail: bool = false, // pipefail: pipeline fails if any command fails
 opt_noglob: bool = false, // -f / -o noglob: no pathname expansion
+opt_nullglob: bool = false, // shopt nullglob: a glob with no match expands to nothing
+// Aliases expand only in an interactive shell or after `shopt -s
+// expand_aliases` (bash). main() sets it for the interactive prompt.
+expand_aliases: bool = false,
 // Nesting depth of executeCommand. Command substitution and PROMPT_COMMAND
 // re-enter it, and the session trace records only depth 0.
 exec_depth: u16 = 0,

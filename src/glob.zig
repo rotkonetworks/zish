@@ -5,15 +5,15 @@ const compat = @import("compat.zig");
 
 pub fn expandGlob(allocator: std.mem.Allocator, pattern: []const u8) ![][]const u8 {
     // check if pattern contains glob characters
-    if (!hasGlobChars(pattern)) {
-        // no glob chars, return as-is
+    if (!hasActiveGlobChars(pattern)) {
+        // no (unescaped) glob chars, return as-is
         const result = try allocator.alloc([]const u8, 1);
         result[0] = try allocator.dupe(u8, pattern);
         return result;
     }
 
     // handle different glob types
-    if (std.mem.indexOf(u8, pattern, "**") != null) {
+    if (hasActiveDoubleStar(pattern)) {
         return expandRecursiveGlob(allocator, pattern);
     } else {
         return expandSimpleGlob(allocator, pattern);
@@ -34,6 +34,43 @@ pub inline fn hasGlobChars(pattern: []const u8) bool {
         if (glob_char_table[c]) return true;
     }
     return false;
+}
+
+/// Like hasGlobChars, but a backslash-escaped glob character is literal.
+/// Patterns built from quoted text (eval.zig FieldBuilder) escape their quoted
+/// glob characters this way.
+fn hasActiveGlobChars(pattern: []const u8) bool {
+    var i: usize = 0;
+    while (i < pattern.len) : (i += 1) {
+        if (pattern[i] == '\\') {
+            i += 1;
+        } else if (glob_char_table[pattern[i]]) return true;
+    }
+    return false;
+}
+
+/// An unescaped `**` (`x\**` is a literal star followed by `*`).
+fn hasActiveDoubleStar(pattern: []const u8) bool {
+    var i: usize = 0;
+    while (i + 1 < pattern.len) : (i += 1) {
+        if (pattern[i] == '\\') {
+            i += 1;
+        } else if (pattern[i] == '*' and pattern[i + 1] == '*') return true;
+    }
+    return false;
+}
+
+/// Remove pattern escapes from a component that has no active glob chars.
+fn unescape(allocator: std.mem.Allocator, comp: []const u8) ![]u8 {
+    var out = try allocator.alloc(u8, comp.len);
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < comp.len) : (i += 1) {
+        if (comp[i] == '\\' and i + 1 < comp.len) i += 1;
+        out[n] = comp[i];
+        n += 1;
+    }
+    return allocator.realloc(out, n);
 }
 
 fn joinPath(allocator: std.mem.Allocator, prefix: []const u8, name: []const u8) ![]const u8 {
@@ -77,8 +114,10 @@ fn expandSimpleGlob(allocator: std.mem.Allocator, pattern: []const u8) ![][]cons
             if (comp.len == 0) {
                 // trailing slash: directories only, keep the slash
                 if (isDirPath(prefix)) try next.append(allocator, try joinPath(allocator, prefix, ""));
-            } else if (!hasGlobChars(comp)) {
-                const joined = try joinPath(allocator, prefix, comp);
+            } else if (!hasActiveGlobChars(comp)) {
+                const lit = try unescape(allocator, comp);
+                defer allocator.free(lit);
+                const joined = try joinPath(allocator, prefix, lit);
                 std.Io.Dir.cwd().access(compat.io(), joined, .{}) catch {
                     allocator.free(joined);
                     continue;

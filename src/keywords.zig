@@ -49,6 +49,7 @@ pub const shell_builtins = [_][]const u8{
     "fg",
     "getopts",
     "hash",
+    "shopt",
     "help",
     "history",
     "jobs",

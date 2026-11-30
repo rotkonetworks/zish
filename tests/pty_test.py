@@ -300,6 +300,15 @@ def _(sh):
     expect_soon(sh, "did you mean: git?")
 
 
+@test("aliases expand at the interactive prompt")
+def _(sh):
+    # Non-interactive shells no longer expand aliases (bash); the prompt must.
+    sh.sendline("alias zz_al='echo ALIASED'")
+    sh.read()
+    sh.sendline("zz_al ok")
+    expect_soon(sh, "ALIASED ok")
+
+
 @test("exit status is tracked")
 def _(sh):
     sh.sendline("false")

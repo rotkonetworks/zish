@@ -13,6 +13,18 @@
 - Brace expansion skips quoted text and works after a quoted prefix (#21).
 - `case` and `[[ == ]]` match quoted pattern characters literally (#22).
 - Parse errors go to stderr (#23). Alias expansion keeps argument quoting (#24).
+- `"$*"` joins with the first character of IFS (#25).
+- `${x%"pat"}`, `${x#"pat"}`, `${x/"pat"/"rep"}`: quotes are removed and quoted parts match literally; `\/` is a literal slash in `${x//pat/rep}` (#26).
+- Several process substitutions in one command each get their own command, and `< <(cmd)` / `> >(cmd)` work as redirect targets (#27).
+- A quoted `(` or `)` inside `$(...)` no longer ends it (#28).
+- `printf -v NAME` (#30).
+- A quoted glob character next to an unquoted one (`"app/[id]"/*`) matches literally and the word still globs (#35).
+
+### added
+- `shopt` for the options zish implements: `expand_aliases`, `nullglob`, and turning `extglob` off. Other names are an error, not a silent no-op (#29).
+
+### changed
+- Aliases expand only in interactive shells or after `shopt -s expand_aliases`, as in bash. Scripts and `zish -c` that relied on aliases need that line (#31).
 
 zish now works as Claude Code's shell (`CLAUDE_CODE_SHELL` pointing at a symlink named `bash`).
 

@@ -1282,6 +1282,19 @@ same_as_bash "tokens longer than 1 KiB are whole"     "printf %s '$(head -c 3000
 same_as_bash "[[ == ]] quoted pattern parts literal"  '[[ ax == a"*" ]] && echo m1; [[ a*x == a"*"x ]] && echo m2; [[ abx == a* ]] && echo m3; [[ abx == "a*" ]] || echo n4; p="a*"; [[ abc == $p ]] && echo m6; [[ abc == "$p" ]] || echo n7'
 same_as_bash "case quoted pattern parts literal"      'for w in ax "a*" "[" "a\\b"; do case $w in a"*") echo "1:$w";; "[") echo "2:$w";; '"'"'a\b'"'"') echo "3:$w";; "*") echo never;; *) echo "4:$w";; esac; done; p="a*"; case ax in "$p") echo q;; $p) echo u;; esac'
 
+# Second round (#25-#31, #35).
+same_as_bash "\"\$*\" joins with IFS[0] (#25)"        'IFS=:; set -- a b; echo "$*" "${*}"; IFS=; echo "$*"; unset IFS; echo "$*"; IFS=,; set -- a "b c"; printf "[%s]" $* "$*"; echo'
+same_as_bash "\${x%\"pat\"} quote removal (#26)"      'x=abc; echo ${x%"c"} ${x#"a"} ${x/b/"B"} ${x/"b"/X}; x="a*c"; echo ${x%"*c"} ${x#a"*"} ${x/"*"/S}; p="*c"; x=abc; echo ${x%$p} ${x%"$p"}; x=p/t/f.txt; echo ${x//\//-}'
+same_as_bash "process substitution order (#27)"     'cat <(echo 1) <(echo 2) <(echo 3); diff <(echo a) <(echo b); echo rc=$?'
+same_as_bash "< <(cmd) and > >(cmd) redirects (#27)" 'n=0; while read -r l; do n=$((n+1)); done < <(printf "a\nb c\n"); echo n=$n; wc -l < <(seq 3); echo hi > >(cat); sleep 0.1'
+same_as_bash "quoted paren inside \$(...) (#28)"     'x=$(echo "("); echo "[$x]"; echo "$(echo ")")" $(echo '"')'"' "(" \( ) "a$(echo "b(c")d" $(echo $(echo "x)"))'
+same_as_bash "shopt expand_aliases/nullglob (#29,#31)" 'shopt -q nullglob; echo $?; shopt -s nullglob; echo [*.zz_none]; shopt -u nullglob; shopt -u extglob; echo $?; shopt -p nullglob; shopt nullglob; echo $?; shopt -s expand_aliases; alias e=echo
+e aliased'
+same_as_bash "no alias expansion in -c (#31)"       'alias e=echo
+e hi 2>/dev/null; echo rc=$?'
+same_as_bash "printf -v (#30)"                      'printf -v z "%s-%d" hi 5; echo "[$z]"; printf -v z "%s\n" a b; printf "[%s]" "$z"; printf -v z -- "%s" x; echo "[$z]"'
+same_as_bash "quoted glob chars beside a glob (#35)" 'mkdir -p "g35/[id]"; touch "g35/[id]/p.ts" "g35/x*y"; echo "g35/[id]"/* g35/"x*"* "g35"/*; rm -r g35'
+
 # Invocation: same argv to both shells. -c is a boolean flag and the command
 # is the first operand, so options may follow it. Claude Code runs
 # `$SHELL -c -l '<cmd>'`; zish used to take `-l` as the command string.

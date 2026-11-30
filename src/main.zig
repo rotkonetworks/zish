@@ -248,6 +248,7 @@ pub fn main(init: std.process.Init) void {
         shell_instance.runScriptFile(res.positionals[0], res.positionals[1..]);
     } else {
         // interactive mode
+        shell_instance.expand_aliases = true;
         shell_instance.run() catch |err| {
             std.debug.print("zish: error in interactive mode: {}\n", .{err});
             std.process.exit(1);

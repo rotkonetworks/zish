@@ -131,6 +131,9 @@ pub const Lexer = struct {
     overflow: bool = false,
     // Buffer offset where the current $'...' body starts.
     dsq_mark: usize = 0,
+    // Quote state inside a $(...) body, so a quoted ( or ) is not counted.
+    sub_quote: u8 = 0,
+    sub_esc: bool = false,
     // Brace-expansion depth of the word around the current ${...}.
     outer_brace_depth: u32 = 0,
     buf_len: usize,
@@ -169,6 +172,37 @@ pub const Lexer = struct {
             .paren_depth = 0,
             .brace_depth = 0,
         };
+    }
+
+    /// Track quoting inside a $(...) body. Returns true when `ch` is quoted
+    /// (or is a quote/escape character), so the caller must not count it as
+    /// a parenthesis: `$(echo "(")` was an UnterminatedExpansion.
+    fn parenBodyQuoted(self: *Self, ch: u8) bool {
+        if (self.sub_esc) {
+            self.sub_esc = false;
+            return true;
+        }
+        switch (self.sub_quote) {
+            0 => switch (ch) {
+                '\\' => {
+                    self.sub_esc = true;
+                    return true;
+                },
+                '\'', '"' => {
+                    self.sub_quote = ch;
+                    return true;
+                },
+                else => return false,
+            },
+            '\'' => {
+                if (ch == '\'') self.sub_quote = 0;
+                return true;
+            },
+            else => {
+                if (ch == '\\') self.sub_esc = true else if (ch == '"') self.sub_quote = 0;
+                return true;
+            },
+        }
     }
 
     pub fn deinit(self: *Self) void {
@@ -314,10 +348,14 @@ pub const Lexer = struct {
         _ = self.advance(); // skip opening (
         self.use_buf = true;
         var depth: u32 = 1;
+        self.sub_quote = 0;
+        self.sub_esc = false;
 
         while (depth > 0) {
             const ch = self.peek() orelse break;
-            if (ch == '(') {
+            if (self.parenBodyQuoted(ch)) {
+                // quoted: not a paren
+            } else if (ch == '(') {
                 depth += 1;
             } else if (ch == ')') {
                 depth -= 1;
@@ -330,10 +368,15 @@ pub const Lexer = struct {
             _ = self.advance();
         }
 
+        // Take the value from the buffer it was built in, THEN rotate (as
+        // makeToken does). Rotating first handed back the other buffer — the
+        // previous token's bytes — so `cat <(echo 1) <(echo 2)` ran `echo 2`
+        // for the first substitution.
+        const value = self.buf[self.buf_idx][0..self.buf_len];
         self.rotateBuf();
         return Token{
             .ty = ty,
-            .value = self.buf[self.buf_idx][0..self.buf_len],
+            .value = value,
             .line = self.token_line,
             .column = self.token_col,
         };
@@ -961,6 +1004,8 @@ pub const Lexer = struct {
                         '(' => {
                             self.bufAppend('(');
                             self.paren_depth = 1;
+                            self.sub_quote = 0;
+                            self.sub_esc = false;
                             self.state = .dq_dollar_paren;
                             _ = self.advance();
                         },
@@ -1010,6 +1055,10 @@ pub const Lexer = struct {
                     if (c == null) return error.UnterminatedExpansion;
                     const ch = c.?;
                     self.bufAppend(ch);
+                    if (self.parenBodyQuoted(ch)) {
+                        _ = self.advance();
+                        continue;
+                    }
                     if (ch == '(') self.paren_depth += 1;
                     if (ch == ')') {
                         self.paren_depth -= 1;
@@ -1060,6 +1109,8 @@ pub const Lexer = struct {
                                 self.state = .dollar_dparen;
                             } else {
                                 self.paren_depth = 1;
+                                self.sub_quote = 0;
+                                self.sub_esc = false;
                                 self.state = .dollar_paren;
                             }
                             _ = self.advance();
@@ -1139,6 +1190,10 @@ pub const Lexer = struct {
                     if (c == null) return error.UnterminatedExpansion;
                     const ch = c.?;
                     self.bufAppend(ch);
+                    if (self.parenBodyQuoted(ch)) {
+                        _ = self.advance();
+                        continue;
+                    }
                     if (ch == '(') self.paren_depth += 1;
                     if (ch == ')') {
                         self.paren_depth -= 1;

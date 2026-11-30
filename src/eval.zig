@@ -956,8 +956,10 @@ pub fn evaluateCommand(shell: *Shell, node: *const ast.AstNode) !u8 {
                 break;
             }
             // Mixed quoting (a"b") carries quote markers only the full path
-            // understands.
-            if (std.mem.indexOfScalar(u8, arg, QB) != null) {
+            // understands; <(cmd) / >(cmd) must become a /dev/fd path.
+            if (std.mem.indexOfScalar(u8, arg, QB) != null or
+                std.mem.startsWith(u8, arg, "<(") or std.mem.startsWith(u8, arg, ">("))
+            {
                 needs_full_expansion = true;
                 break;
             }
@@ -1036,7 +1038,7 @@ pub fn evaluateCommand(shell: *Shell, node: *const ast.AstNode) !u8 {
 
     // alias expansion - substitute alias value for command name
     // but prevent infinite recursion for self-referencing aliases like "alias ls='ls --color=auto'"
-    if (shell.aliases.get(cmd_name)) |alias_value| {
+    if (aliasFor(shell, cmd_name)) |alias_value| {
         // check if alias value starts with the same command (self-reference)
         const first_word_end = std.mem.indexOfScalar(u8, alias_value, ' ') orelse alias_value.len;
         const first_word = alias_value[0..first_word_end];
@@ -1062,7 +1064,7 @@ pub fn evaluateCommand(shell: *Shell, node: *const ast.AstNode) !u8 {
     }
 
     // get extra args from self-referencing alias (e.g., "--color=auto" from "ls --color=auto")
-    const alias_extra_args = if (shell.aliases.get(cmd_name)) |alias_value| blk: {
+    const alias_extra_args = if (aliasFor(shell, cmd_name)) |alias_value| blk: {
         const first_word_end = std.mem.indexOfScalar(u8, alias_value, ' ') orelse alias_value.len;
         const first_word = alias_value[0..first_word_end];
         if (std.mem.eql(u8, first_word, cmd_name) and first_word_end < alias_value.len) {
@@ -2171,7 +2173,13 @@ fn applyRedirect(shell: *Shell, node: *const ast.AstNode, saver: *FdSaver) !void
     const target = node.children[1];
     const redirect_type = node.value;
 
-    const expanded_target = if (target.node_type == .string)
+    // `< <(cmd)` / `> >(cmd)`: the target is a process substitution; open its
+    // /dev/fd path like any file (the idiom `while read ...; done < <(cmd)`).
+    const psub: ?[:0]const u8 = if (target.node_type != .string) try expandProcessSubst(shell, target.value) else null;
+    const expanded_target = if (psub) |ps| blk: {
+        defer shell.allocator.free(ps);
+        break :blk try shell.allocator.dupe(u8, ps);
+    } else if (target.node_type == .string)
         try shell.allocator.dupe(u8, target.value)
     else
         try shell.expandVariables(target.value);
@@ -2926,7 +2934,10 @@ fn expandUnquotedWordInto(shell: *Shell, raw: []const u8, out: *std.ArrayList([]
         // below loses which bytes were quoted.
         if (needsQuoteAwareFields(item)) {
             var fb = FieldBuilder{ .shell = shell, .out = out };
-            defer fb.cur.deinit(shell.allocator);
+            defer {
+        fb.cur.deinit(shell.allocator);
+        fb.pat.deinit(shell.allocator);
+    }
             try walkWord(&fb, item, false, false);
             try fb.finish();
             continue;
@@ -2977,7 +2988,10 @@ fn quotedHasListOperand(raw: []const u8) bool {
 /// Fields of a whole double-quoted word, via the quote-aware walker.
 fn expandQuotedFields(shell: *Shell, raw: []const u8, out: *std.ArrayList([]const u8)) !void {
     var fb = FieldBuilder{ .shell = shell, .out = out };
-    defer fb.cur.deinit(shell.allocator);
+    defer {
+        fb.cur.deinit(shell.allocator);
+        fb.pat.deinit(shell.allocator);
+    }
     fb.has = true; // a quoted word is a field even when empty
     try walkWord(&fb, raw, true, false);
     try fb.finish();
@@ -3000,73 +3014,31 @@ fn needsQuoteAwareFields(item: []const u8) bool {
     return false;
 }
 
-/// Index just past the expansion that starts with '$' (or '`') at `at`.
-/// Balanced over nested ${...}, $(...), quotes and backslashes.
-fn expansionEnd(text: []const u8, at: usize) usize {
-    if (text[at] == '`') {
-        var j = at + 1;
-        while (j < text.len) : (j += 1) {
-            if (text[j] == '\\') {
-                j += 1;
-            } else if (text[j] == '`') return j + 1;
-        }
-        return text.len;
-    }
-    if (at + 1 >= text.len) return at + 1;
-    const open = text[at + 1];
-    if (open == '{' or open == '(') {
-        const close: u8 = if (open == '{') '}' else ')';
-        var depth: usize = 1;
-        var j = at + 2;
-        while (j < text.len) : (j += 1) {
-            switch (text[j]) {
-                '\\' => j += 1,
-                '\'' => {
-                    // single quotes are literal-to-the-next-quote in both forms
-                    if (std.mem.indexOfScalarPos(u8, text, j + 1, '\'')) |q| j = q;
-                },
-                '"' => {
-                    var k = j + 1;
-                    while (k < text.len and text[k] != '"') : (k += 1) {
-                        if (text[k] == '\\') k += 1;
-                    }
-                    j = @min(k, text.len - 1);
-                },
-                '`' => j = expansionEnd(text, j) - 1,
-                else => |ch| {
-                    if (ch == open) depth += 1;
-                    if (ch == close) {
-                        depth -= 1;
-                        if (depth == 0) return j + 1;
-                    }
-                },
-            }
-        }
-        return text.len;
-    }
-    if (std.ascii.isAlphabetic(open) or open == '_') {
-        var j = at + 1;
-        while (j < text.len and (std.ascii.isAlphanumeric(text[j]) or text[j] == '_')) j += 1;
-        return j;
-    }
-    if (std.mem.indexOfScalar(u8, "@*#?$!-0123456789", open) != null) return at + 2;
-    return at + 1; // a lone '$' is literal
-}
+/// Index just past the expansion starting at `at` (shared with the flat
+/// expander; see expand.zig).
+const expansionEnd = expand_mod.expansionEnd;
 
 const FieldBuilder = struct {
     shell: *Shell,
     out: *std.ArrayList([]const u8),
     cur: std.ArrayList(u8) = .empty,
+    /// The same field as a glob pattern: quoted glob characters (and every
+    /// backslash) escaped, so `"app/[id]"/*` matches `[id]` literally.
+    pat: std.ArrayList(u8) = .empty,
     /// The current field exists even if empty (`""`, or a quoted empty $x).
     has: bool = false,
     unquoted_glob: bool = false,
-    quoted_glob: bool = false,
 
     fn lit(self: *FieldBuilder, bytes: []const u8, quoted: bool) !void {
         try self.cur.appendSlice(self.shell.allocator, bytes);
+        for (bytes) |c| {
+            const special = c == '\\' or (quoted and (c == '*' or c == '?' or c == '[' or c == ']'));
+            if (special) try self.pat.append(self.shell.allocator, '\\');
+            try self.pat.append(self.shell.allocator, c);
+        }
         self.has = true;
         if (glob.hasGlobChars(bytes)) {
-            if (quoted) self.quoted_glob = true else self.unquoted_glob = true;
+            if (!quoted) self.unquoted_glob = true;
         }
     }
 
@@ -3095,18 +3067,27 @@ const FieldBuilder = struct {
 
     fn finish(self: *FieldBuilder) !void {
         if (!self.has) return;
-        // A quoted glob character would be matched as a pattern by the glob
-        // engine, which has no quoting; refusing to glob the field is the
-        // safe side (`"*"$x` must never list the directory).
-        if (self.unquoted_glob and !self.quoted_glob and !self.shell.opt_noglob) {
-            try appendGlobbedField(self.shell, self.cur.items, self.out);
+        // Glob only when an unquoted glob character is present, with the
+        // escaped pattern: quoted glob characters match literally (`"*"$x`
+        // never lists the directory; `"app/[id]"/*` lists that directory).
+        // No match keeps the field as written.
+        if (self.unquoted_glob and !self.shell.opt_noglob) {
+            const matches = try glob.expandGlob(self.shell.allocator, self.pat.items);
+            defer glob.freeGlobResults(self.shell.allocator, matches);
+            if (matches.len > 0 and !(matches.len == 1 and std.mem.eql(u8, matches[0], self.pat.items))) {
+                for (matches) |m| try self.out.append(self.shell.allocator, try self.shell.allocator.dupe(u8, m));
+            } else if (self.shell.opt_nullglob) {
+                // no match, no field
+            } else {
+                try self.out.append(self.shell.allocator, try self.shell.allocator.dupe(u8, self.cur.items));
+            }
         } else {
             try self.out.append(self.shell.allocator, try self.shell.allocator.dupe(u8, self.cur.items));
         }
         self.cur.clearRetainingCapacity();
+        self.pat.clearRetainingCapacity();
         self.has = false;
         self.unquoted_glob = false;
-        self.quoted_glob = false;
     }
 };
 
@@ -3317,6 +3298,12 @@ fn walkWord(fb: *FieldBuilder, text: []const u8, quoted: bool, raw: bool) anyerr
     }
 }
 
+/// The alias for `name`, when aliases are being expanded at all.
+fn aliasFor(shell: *Shell, name: []const u8) ?[]const u8 {
+    if (!shell.expand_aliases) return null;
+    return shell.aliases.get(name);
+}
+
 // Step 4 of the pipeline: glob-expand one field, appending each match — or the
 // field itself when the pattern matches nothing (bash keeps the pattern).
 // `set -f` / `set -o noglob` skips this step entirely, so the pattern reaches
@@ -3329,6 +3316,7 @@ fn appendGlobbedField(shell: *Shell, word: []const u8, out: *std.ArrayList([]con
             for (glob_results) |m| try out.append(shell.allocator, try shell.allocator.dupe(u8, m));
             return;
         }
+        if (shell.opt_nullglob) return;
     }
     try out.append(shell.allocator, try shell.allocator.dupe(u8, word));
 }
