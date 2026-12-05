@@ -1309,6 +1309,29 @@ same_as_bash "cmd-position \$B in pipeline"  'B="tr a b"; echo aa | $B'
 same_as_bash "cmd-position \$B not aliased"  'shopt -s expand_aliases; alias e="echo ALIAS"; B="e"; $B 2>&1 | grep -c ALIAS'
 same_as_bash "cmd-position mixed quoting"    'B="printf [%s]"; $B"x" y 2>/dev/null; echo " rc=$?"; c=ec; ${c}ho "a  b"'
 
+# Parser: unmatched closing tokens at top level used to stop parsecommandlist()
+# without parse() checking for EOF, silently executing the prefix and dropping
+# the rest of the line (`cat file)(())(()` ran `cat file`). Also POSIX function
+# lookahead in parsesimplecommand() swallowed `(` / `)` and fell through on
+# invalid syntax like `echo(hi` or `echo() echo hi`, and parse errors returned 1
+# instead of bash's 2.
+same_as_bash "stray closing parens are parse error" 'echo hello)(())(()'
+same_as_bash "trailing ) is parse error"            'echo hi)'
+same_as_bash "extra ) after subshell"               '(echo hi))'
+same_as_bash "extra } after brace group"            '{ echo hi; }}'
+same_as_bash "stray closing keyword fi/done/esac"   'echo hi; fi'
+same_as_bash "stray done after command"             'echo hi; done'
+same_as_bash "stray ;; after command"               'echo hi;;'
+same_as_bash "bare ) is parse error"                ')'
+same_as_bash "stray ) inside case arm"              'case a in a) echo hi) ;; esac'
+same_as_bash "unquoted ( after command word"        'echo(hi)'
+same_as_bash "unterminated ( after command word"    'echo(hi'
+same_as_bash "function def needs compound body"     'echo() echo hi'
+same_as_bash "assignment word cannot be func name"  'a=b() { :; }'
+same_as_bash "function def with newline before {"   $'f()\n{\n  echo hi\n}\nf'
+same_as_bash "function def with compound bodies"    'f() (echo sub); g() if true; then echo ok; fi; f; g'
+same_as_bash "parse error exit status is 2 in eval" 'eval "fi" 2>/dev/null; echo $?'
+
 # Invocation: same argv to both shells. -c is a boolean flag and the command
 # is the first operand, so options may follow it. Claude Code runs
 # `$SHELL -c -l '<cmd>'`; zish used to take `-l` as the command string.

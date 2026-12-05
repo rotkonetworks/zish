@@ -1646,13 +1646,13 @@ fn source(shell: *Shell, args: []const []const u8) !u8 {
 
     var p = parser.Parser.init(content, shell.allocator) catch {
         try shell.stderr().print("{s}: {s}: Parse error\n", .{ args[0], filename });
-        return 1;
+        return 2;
     };
     defer p.deinit();
 
     const tree = p.parse() catch {
         try shell.stderr().print("{s}: {s}: Syntax error\n", .{ args[0], filename });
-        return 1;
+        return 2;
     };
 
     return try eval_mod.evaluateAst(shell, tree);

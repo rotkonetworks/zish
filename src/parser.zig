@@ -117,6 +117,13 @@ pub const Parser = struct {
 
         const root = try self.parsecommandlist();
 
+        // parsecommandlist stops on closing tokens (')', '}', 'fi', 'done',
+        // 'esac', ';;', ...) so compound commands can share it. At top level
+        // any token remaining after the list is unmatched and a syntax error.
+        if (self.current_token.ty != .Eof) {
+            return error.UnexpectedToken;
+        }
+
         self.state = .complete;
 
         // validate the resulting ast for security
@@ -173,7 +180,7 @@ pub const Parser = struct {
         }
 
         if (commands.items.len == 0) {
-            return error.EmptyInput;
+            return if (self.current_token.ty == .Eof) error.EmptyInput else error.UnexpectedToken;
         }
 
         if (commands.items.len == 1) {
@@ -256,23 +263,9 @@ pub const Parser = struct {
         return result;
     }
 
-    fn parsecommand(self: *Self) parsererror!*const ast.AstNode {
-        // recursion depth check
-        if (self.recursion_depth >= types.MAX_RECURSION_DEPTH) {
-            return error.RecursionLimitExceeded;
-        }
-
-        self.recursion_depth = try types.checkedAdd(types.RecursionDepth, self.recursion_depth, 1);
-        defer self.recursion_depth -= 1;
-
-        // Compound commands accept trailing redirects that apply to the whole
-        // construct — `while read x; do ...; done < file`, `{ ...; } > out`,
-        // `for i in ..; do ..; done 2>err`. Parse the construct, then run it
-        // through the same parseredirects() the simple-command path uses so the
-        // redirect wraps the entire compound node (evaluateRedirect applies the
-        // fds around the whole subtree). parsesimplecommand already absorbs its
-        // own redirects; function/test/arith do not take a trailing redirect
-        // here, so they return directly.
+    /// Parse a compound command (and any trailing redirections attached to it),
+    /// or return null when the current token does not start one.
+    fn parsecompound(self: *Self) parsererror!?*const ast.AstNode {
         const compound = switch (self.current_token.ty) {
             .If => try self.parseif(),
             .While => try self.parsewhile(),
@@ -284,13 +277,35 @@ pub const Parser = struct {
             .LeftParen => try self.parsesubshell(),
             .TestOpen => try self.parsetest(), // `[[ .. ]] 2>/dev/null`
             .ArithCommand => try self.parsearithcommand(), // `(( .. )) 2>x`
-            // A function definition's redirects bind at CALL time, not
-            // definition time, so it must NOT be wrapped here — it keeps its own
-            // exit and handles redirects on the stored body.
-            .Function => return self.parsefunction(),
-            else => return self.parsesimplecommand(),
+            else => return null,
         };
-        return self.parseredirects(compound);
+        return try self.parseredirects(compound);
+    }
+
+    fn parsecommand(self: *Self) parsererror!*const ast.AstNode {
+        // recursion depth check
+        if (self.recursion_depth >= types.MAX_RECURSION_DEPTH) {
+            return error.RecursionLimitExceeded;
+        }
+
+        self.recursion_depth = try types.checkedAdd(types.RecursionDepth, self.recursion_depth, 1);
+        defer self.recursion_depth -= 1;
+
+        // Compound commands accept trailing redirects that apply to the whole
+        // construct — `while read x; do ...; done < file`, `{ ...; } > out`,
+        // `for i in ..; do ..; done 2>err`.
+        if (try self.parsecompound()) |compound| {
+            return compound;
+        }
+
+        // A function definition's redirects bind at CALL time, not
+        // definition time, so it must NOT be wrapped here — it keeps its own
+        // exit and handles redirects on the stored body (via parsecompound).
+        if (self.current_token.ty == .Function) {
+            return self.parsefunction();
+        }
+
+        return self.parsesimplecommand();
     }
 
     // A leading word is a variable assignment only when the name left of '=' is a
@@ -334,25 +349,26 @@ pub const Parser = struct {
             }
             switch (self.current_token.ty) {
                 .Word => {
-                    // Check for POSIX function definition: name() { ... }
-                    if (words.items.len == 0 and prefix_assignments.items.len == 0 and redirects.items.len == 0 and self.peek_token.ty == .LeftParen) {
-                        const name_token = self.current_token;
+                    // Check for POSIX function definition: name() compound_command.
+                    // In POSIX/bash, an unquoted '(' after a command word is only valid
+                    // as a function definition (array assignments `name=(...)` are lexed
+                    // as a single Word token); anything else (e.g. `echo(hi)`,
+                    // `echo() echo hi`) is a syntax error — never swallow '(' or ')'.
+                    if (words.items.len == 0 and prefix_assignments.items.len == 0 and redirects.items.len == 0 and self.peek_token.ty == .LeftParen and !isAssignmentWord(self.current_token.value)) {
+                        const name_line = self.current_token.line;
+                        const name_col = self.current_token.column;
+                        const name = try self.builder.arena.allocator().dupe(u8, self.current_token.value);
                         try self.nextToken(); // consume name
-                        if (self.current_token.ty == .LeftParen) {
-                            try self.nextToken(); // consume '('
-                            if (self.current_token.ty == .RightParen) {
-                                try self.nextToken(); // consume ')'
-                                if (self.current_token.ty == .LeftBrace) {
-                                    // This is a function definition
-                                    const body = try self.parsegroup();
-                                    return self.builder.createfunctiondef(name_token.value, body, name_token.line, name_token.column);
-                                }
-                            }
+                        try self.nextToken(); // consume '('
+                        if (self.current_token.ty != .RightParen) {
+                            return error.UnexpectedToken;
                         }
-                        // Not a function definition, treat as command - restore parsing
-                        const word = try self.builder.createword(name_token.value, name_token.line, name_token.column);
-                        try words.append(self.builder.arena.allocator(), word);
-                        continue;
+                        try self.nextToken(); // consume ')'
+                        while (self.current_token.ty == .NewLine) {
+                            try self.nextToken();
+                        }
+                        const body = (try self.parsecompound()) orelse return error.UnexpectedToken;
+                        return self.builder.createfunctiondef(name, body, name_line, name_col);
                     }
 
                     // Check if this word is an assignment (contains =)
@@ -972,6 +988,8 @@ pub const Parser = struct {
         // expect ';;' to terminate case item (optional before esac)
         if (self.current_token.ty == .DoubleSemi) {
             try self.nextToken(); // consume ';;'
+        } else if (self.current_token.ty != .Esac) {
+            return error.UnexpectedToken;
         }
 
         // children[0] = body, children[1..] = one node per alternation branch
@@ -1039,7 +1057,7 @@ pub const Parser = struct {
         if (self.current_token.ty != .Word) {
             return error.UnexpectedToken;
         }
-        const name = self.current_token.value;
+        const name = try self.builder.arena.allocator().dupe(u8, self.current_token.value);
         try self.nextToken();
 
         // optional ()
@@ -1051,11 +1069,11 @@ pub const Parser = struct {
             try self.nextToken(); // consume ')'
         }
 
-        // expect { body }
-        if (self.current_token.ty != .LeftBrace) {
-            return error.UnexpectedToken;
+        while (self.current_token.ty == .NewLine) {
+            try self.nextToken();
         }
-        const body = try self.parsegroup();
+
+        const body = (try self.parsecompound()) orelse return error.UnexpectedToken;
 
         return self.builder.createfunctiondef(name, body, func_token.line, func_token.column);
     }

@@ -1740,15 +1740,16 @@ pub fn evaluateArithmetic(self: *Shell, expr: []const u8) arith.SourceError!i64 
 
 pub fn executeCommandInternal(self: *Shell, command: []const u8) !u8 {
     // Diagnostics go to stderr: `x=$(eval 'bad(')` must not capture them.
+    // Bash exits 2 on syntax/parse errors (including inside eval).
     var cmd_parser = parser.Parser.init(command, self.allocator) catch |err| {
         try self.stderr().print("zish: parse error: {}\n", .{err});
-        return 1;
+        return 2;
     };
     defer cmd_parser.deinit();
 
     const ast_root = cmd_parser.parse() catch |err| {
         try self.stderr().print("zish: parse error: {}\n", .{err});
-        return 1;
+        return 2;
     };
 
     return eval.evaluateAst(self, ast_root);
