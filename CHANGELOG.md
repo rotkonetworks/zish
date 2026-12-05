@@ -1,5 +1,13 @@
 # changelog
 
+## v0.26.2
+
+### fixed
+- Unquoted expansions in command position (`$B`, `$(...)`, backticks) field-split and glob like any other word, matching bash.
+- Unmatched closing tokens (`)`, `}`, `fi`, `done`, `esac`, `;;`, ...) at top level or inside a `case` arm are parse errors instead of silently executing the prefix and dropping the rest of the input (#36).
+- An unquoted `(` after a command word (`echo(hi`, `echo() echo hi`) is a parse error instead of silently swallowing the parens; POSIX and `function` definitions accept newlines before the body and any compound command body (#37).
+- Parse and syntax errors exit with status 2 instead of 1, matching bash (#38).
+
 ## v0.26.1
 
 ### changed
