@@ -1,0 +1,8 @@
+name = "cnt"
+tier = "standard"
+version = "0.1.0"
+help = "count lines on stdin — single integer out"
+usage = "cnt < FILE"
+bin = "cnt"
+lang = "c"
+src = "main.c"

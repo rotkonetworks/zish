@@ -1,0 +1,8 @@
+name = "fetch"
+tier = "standard"
+version = "1.0.0"
+help = "download a URL and write the body to stdout"
+usage = "fetch URL"
+bin = "fetch"
+lang = "sh"
+src = "fetch.sh"

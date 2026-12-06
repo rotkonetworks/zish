@@ -1,0 +1,8 @@
+name = "hello"
+tier = "standard"
+version = "0.1.0"
+help = "say hello"
+usage = "hello"
+bin = "hello"
+lang = "sh"
+src = "hello.sh"

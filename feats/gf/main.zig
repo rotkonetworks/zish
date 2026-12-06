@@ -704,15 +704,26 @@ fn foldFlags(out: []const u8, flags: []Flag) bool {
     return any;
 }
 
-/// Run the jev screen. `.unavailable` (no jevx feat, no rubric, jevx failed)
-/// falls through to the agent judge exactly as before the screen existed.
-fn jevScreen(init: std.process.Init, root: []const u8, dest: []const u8, sha: []const u8) ScreenOutcome {
+const ScreenResult = struct {
+    verdict: []const u8,
+    /// {"verdict":..,"chunks":N,"complete":B,"flags":{"k":{"max":P,"at":"src/f:L"},..}}
+    json: []const u8,
+    /// the highest flag, for the one-line report
+    top: Flag,
+    chunks: usize,
+};
+
+/// Screen the source package at `dest` (feat.toml + src/) with jevx and the
+/// jev rubric. Records nothing: the install path ledgers the result, and
+/// `gf screen <dir>` prints it. Null when the screen could not run (no jevx
+/// feat, no rubric, jevx failed, output unreadable); the reason is printed.
+fn screenPackage(init: std.process.Init, root: []const u8, dest: []const u8) ?ScreenResult {
     const ar = init.arena.allocator();
     var jbuf: [4096]u8 = undefined;
-    const jevx_bin = resolveFeatBin(root, "jevx", &jbuf) orelse return .unavailable;
-    const rubric_bytes = feat.rubric(ar, init.io, "feat-review-jev-v1.jevx", @embedFile("rubrics/feat-review-jev-v1.jevx")) orelse return .unavailable;
+    const jevx_bin = resolveFeatBin(root, "jevx", &jbuf) orelse return null;
+    const rubric_bytes = feat.rubric(ar, init.io, "feat-review-jev-v1.jevx", @embedFile("rubrics/feat-review-jev-v1.jevx")) orelse return null;
     var rbuf: [4096]u8 = undefined;
-    const rubric = feat.spillTemp(ar, init.io, &rbuf, "gf-rubric-jev.jevx", rubric_bytes) orelse return .unavailable;
+    const rubric = feat.spillTemp(ar, init.io, &rbuf, "gf-rubric-jev.jevx", rubric_bytes) orelse return null;
     defer feat.unlink(rubric);
 
     // the flag keys, in rubric order: the question lines' keys
@@ -721,29 +732,29 @@ fn jevScreen(init: std.process.Init, root: []const u8, dest: []const u8, sha: []
     while (rl.next()) |l| {
         var k: usize = 0;
         while (k < l.len and (std.ascii.isAlphanumeric(l[k]) or l[k] == '_')) k += 1;
-        if (k > 0 and k < l.len and l[k] == '?' and !std.mem.startsWith(u8, l, "set")) keys.append(ar, .{ .key = l[0..k] }) catch return .unavailable;
+        if (k > 0 and k < l.len and l[k] == '?' and !std.mem.startsWith(u8, l, "set")) keys.append(ar, .{ .key = l[0..k] }) catch return null;
     }
-    if (keys.items.len == 0) return .unavailable;
+    if (keys.items.len == 0) return null;
 
     // state: the manifest, as JSON
     var mpb: [4096]u8 = undefined;
-    const mpath = std.fmt.bufPrint(&mpb, "{s}/feat.toml", .{dest}) catch return .unavailable;
-    const manifest = feat.readFile(ar, init.io, mpath, 64 * 1024) catch return .unavailable;
+    const mpath = std.fmt.bufPrint(&mpb, "{s}/feat.toml", .{dest}) catch return null;
+    const manifest = feat.readFile(ar, init.io, mpath, 64 * 1024) catch return null;
     var state: std.ArrayListUnmanaged(u8) = .empty;
-    state.appendSlice(ar, "{\"manifest\":\"") catch return .unavailable;
+    state.appendSlice(ar, "{\"manifest\":\"") catch return null;
     // feat.jsonEscape, not appendJsonStr: that one drops control bytes, which
     // would run the manifest's lines together.
-    feat.jsonEscape(&state, ar, manifest) catch return .unavailable;
-    state.appendSlice(ar, "\"}") catch return .unavailable;
+    feat.jsonEscape(&state, ar, manifest) catch return null;
+    state.appendSlice(ar, "\"}") catch return null;
 
     // the chunks
     var chunks: std.ArrayListUnmanaged(u8) = .empty;
     var complete = true;
     var nchunks: usize = 0;
     var sbuf: [4096]u8 = undefined;
-    const src_dir = std.fmt.bufPrint(&sbuf, "{s}/src", .{dest}) catch return .unavailable;
+    const src_dir = std.fmt.bufPrint(&sbuf, "{s}/src", .{dest}) catch return null;
     var names_buf: [64][]u8 = undefined;
-    const srcs = listDir(init, src_dir, &names_buf) orelse return .unavailable;
+    const srcs = listDir(init, src_dir, &names_buf) orelse return null;
     for (srcs) |sname| {
         var fb: [4096]u8 = undefined;
         const fp = std.fmt.bufPrint(&fb, "{s}/{s}", .{ src_dir, sname }) catch continue;
@@ -752,55 +763,64 @@ fn jevScreen(init: std.process.Init, root: []const u8, dest: []const u8, sha: []
             continue;
         };
         var rel: [600]u8 = undefined;
-        nchunks += chunkSource(&chunks, std.fmt.bufPrint(&rel, "src/{s}", .{sname}) catch "src/?", text) catch return .unavailable;
+        nchunks += chunkSource(&chunks, std.fmt.bufPrint(&rel, "src/{s}", .{sname}) catch "src/?", text) catch return null;
     }
-    if (nchunks == 0) return .unavailable;
+    if (nchunks == 0) return null;
 
     // argv: env jevx -x RUBRIC -s STATE [--mock M]
-    const sz = ar.dupeSentinel(u8, state.items, 0) catch return .unavailable;
-    const jz = ar.dupeSentinel(u8, jevx_bin, 0) catch return .unavailable;
-    const rz = ar.dupeSentinel(u8, rubric, 0) catch return .unavailable;
+    const sz = ar.dupeSentinel(u8, state.items, 0) catch return null;
+    const jz = ar.dupeSentinel(u8, jevx_bin, 0) catch return null;
+    const rz = ar.dupeSentinel(u8, rubric, 0) catch return null;
     var argv: [9]?[*:0]const u8 = .{ "env", jz.ptr, "-x", rz.ptr, "-s", sz.ptr, null, null, null };
     if (feat.env(ar, init.io, "ZISH_JEV_MOCK")) |m| {
         argv[6] = "--mock";
-        argv[7] = (ar.dupeSentinel(u8, m, 0) catch return .unavailable).ptr;
+        argv[7] = (ar.dupeSentinel(u8, m, 0) catch return null).ptr;
     }
     const out = execCaptureStdin(init, argv[0..8 :null], chunks.items) orelse {
-        print("gf: jev screen did not run (jevx failed: key? network?); trying the agent judge\n", .{});
-        return .unavailable;
+        _ = fail("jev screen did not run (jevx failed: key? network?)", .{});
+        return null;
     };
     if (!foldFlags(out, keys.items)) {
-        print("gf: jev screen output did not parse; trying the agent judge\n", .{});
-        return .unavailable;
+        _ = fail("jev screen output did not parse", .{});
+        return null;
     }
     const verdict = screenVerdict(keys.items, complete);
 
     // result: {"verdict":..,"chunks":N,"flags":{"k":{"max":P,"at":"src/f:L"},..}}
     var res: std.ArrayListUnmanaged(u8) = .empty;
     var nb: [64]u8 = undefined;
-    res.appendSlice(ar, "{\"verdict\":\"") catch return .unavailable;
-    res.appendSlice(ar, verdict) catch return .unavailable;
-    res.appendSlice(ar, std.fmt.bufPrint(&nb, "\",\"chunks\":{d},\"complete\":{},\"flags\":{{", .{ nchunks, complete }) catch return .unavailable) catch return .unavailable;
+    res.appendSlice(ar, "{\"verdict\":\"") catch return null;
+    res.appendSlice(ar, verdict) catch return null;
+    res.appendSlice(ar, std.fmt.bufPrint(&nb, "\",\"chunks\":{d},\"complete\":{},\"flags\":{{", .{ nchunks, complete }) catch return null) catch return null;
     for (keys.items, 0..) |f, i| {
-        if (i > 0) res.append(ar, ',') catch return .unavailable;
-        res.append(ar, '"') catch return .unavailable;
-        appendJsonStr(&res, f.key) catch return .unavailable;
-        res.appendSlice(ar, std.fmt.bufPrint(&nb, "\":{{\"max\":{d},\"at\":\"", .{f.max}) catch return .unavailable) catch return .unavailable;
-        appendJsonStr(&res, f.at) catch return .unavailable;
-        res.appendSlice(ar, "\"}") catch return .unavailable;
+        if (i > 0) res.append(ar, ',') catch return null;
+        res.append(ar, '"') catch return null;
+        appendJsonStr(&res, f.key) catch return null;
+        res.appendSlice(ar, std.fmt.bufPrint(&nb, "\":{{\"max\":{d},\"at\":\"", .{f.max}) catch return null) catch return null;
+        appendJsonStr(&res, f.at) catch return null;
+        res.appendSlice(ar, "\"}") catch return null;
     }
-    res.appendSlice(ar, "}}") catch return .unavailable;
+    res.appendSlice(ar, "}}") catch return null;
 
-    const reviewer = feat.env(ar, init.io, "JEVX_MODEL") orelse "typesafe/jev-1.13";
-    reviewLedgerAppend(root, sha, "feat-review-jev-v1", reviewer, verdict, res.items);
-
-    // the highest flag, for the one-line report
     var top = keys.items[0];
     for (keys.items) |f| {
         if (f.max > top.max) top = f;
     }
-    print("gf: jev screen: verdict {s} over {d} chunks (highest: {s} {d:.2} at {s}; recorded in ledger)\n", .{ verdict, nchunks, top.key, top.max, top.at });
-    return if (std.mem.eql(u8, verdict, "escalate")) .escalate else .decided;
+    return .{ .verdict = verdict, .json = res.items, .top = top, .chunks = nchunks };
+}
+
+/// Run the jev screen on an install and ledger it. `.unavailable` falls
+/// through to the agent judge exactly as before the screen existed.
+fn jevScreen(init: std.process.Init, root: []const u8, dest: []const u8, sha: []const u8) ScreenOutcome {
+    const ar = init.arena.allocator();
+    const r = screenPackage(init, root, dest) orelse {
+        print("gf: jev screen unavailable; trying the agent judge\n", .{});
+        return .unavailable;
+    };
+    const reviewer = feat.env(ar, init.io, "JEVX_MODEL") orelse "typesafe/jev-1.13";
+    reviewLedgerAppend(root, sha, "feat-review-jev-v1", reviewer, r.verdict, r.json);
+    print("gf: jev screen: verdict {s} over {d} chunks (highest: {s} {d:.2} at {s}; recorded in ledger)\n", .{ r.verdict, r.chunks, r.top.key, r.top.max, r.top.at });
+    return if (std.mem.eql(u8, r.verdict, "escalate")) .escalate else .decided;
 }
 
 /// Exec `agent --judge` on the installed source and append the verdict. All
@@ -1010,7 +1030,10 @@ fn validateTree(init: std.process.Init, tmp: []const u8, payload_dir: []const u8
 /// Names are duped into `alloc`; more than names.len entries fails closed
 /// (null) — a legitimate feat archive is tiny.
 fn listDir(init: std.process.Init, path: []const u8, names: [][]u8) ?[][]u8 {
-    var dir = std.Io.Dir.openDirAbsolute(init.io, path, .{ .iterate = true }) catch return null;
+    // cwd().openDir resolves a relative path and still works for an absolute
+    // one (openat ignores the base fd when the path is absolute); openDirAbsolute
+    // asserts-and-panics on a relative path, which `gf screen <dir>` can pass.
+    var dir = std.Io.Dir.cwd().openDir(init.io, path, .{ .iterate = true }) catch return null;
     defer dir.close(init.io);
     var it = dir.iterate();
     var n: usize = 0;
@@ -1827,7 +1850,8 @@ fn run(init: std.process.Init) u8 {
             "       gf search <query>          find feats in the index (AUR-style)\n" ++
             "       gf <url>                   fetch a feat tarball from a URL, install into the extra tier\n" ++
             "       gf publish [dir]           sign + push a release tag, emit the index line (cargo-style)\n" ++
-            "       gf status [feat] [--json]  show install + review history (the ledger fold)\n", .{});
+            "       gf status [feat] [--json]  show install + review history (the ledger fold)\n" ++
+            "       gf screen <dir>            run the jev screen on a source package, print the result\n", .{});
         return 1;
     };
 
@@ -1862,6 +1886,20 @@ fn run(init: std.process.Init) u8 {
         const q = args.next() orelse "";
         if (args.next() != null) return usage("usage: gf search [query]", .{});
         return cmdSearch(init, q);
+    }
+
+    // `gf screen <dir>`: the jev screen alone, on a source package directory
+    // (feat.toml + src/), result JSON on stdout. Installs and records nothing;
+    // benchmark/screen measures the screen with it.
+    if (std.mem.eql(u8, first, "screen")) {
+        const dir = args.next() orelse return usage("usage: gf screen <dir>", .{});
+        if (args.next() != null) return usage("usage: gf screen <dir>", .{});
+        var rb: [4096]u8 = undefined;
+        const root = featRootPath(init, &rb) orelse return fail("no HOME", .{});
+        const r = screenPackage(init, root, dir) orelse return fail("jev screen unavailable for {s} (jevx feat, rubric, feat.toml and src/ are needed)", .{dir});
+        _ = linux.write(1, r.json.ptr, r.json.len);
+        _ = linux.write(1, "\n", 1);
+        return 0;
     }
 
     if (std.mem.eql(u8, first, "publish")) {

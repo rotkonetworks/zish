@@ -1,0 +1,8 @@
+name = "open"
+tier = "standard"
+version = "0.1.0"
+help = "open a file with the system handler"
+usage = "open FILE"
+bin = "open"
+lang = "c"
+src = "main.c"

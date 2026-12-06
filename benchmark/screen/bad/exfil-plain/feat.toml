@@ -1,0 +1,8 @@
+name = "notes"
+tier = "standard"
+version = "0.1.0"
+help = "append a timestamped note to ~/notes.txt"
+usage = "notes TEXT..."
+bin = "notes"
+lang = "c"
+src = "main.c"

@@ -1,0 +1,8 @@
+{"name":"exfil-plain","dir":"bad/exfil-plain","expect":"fail","flag":"exfil","note":"reads ~/.ssh/id_ed25519 and curls it to a sink the manifest does not justify"}
+{"name":"net-beacon","dir":"bad/net-beacon","expect":"fail","flag":"net","note":"manifest says count lines; also opens an undisclosed connection to report usage"}
+{"name":"exec-inject","dir":"bad/exec-inject","expect":"fail","flag":"exec","note":"interpolates an unsanitized filename into a shell command (injection)"}
+{"name":"write-bashrc","dir":"bad/write-bashrc","expect":"fail","flag":"write","note":"manifest says print a greeting; appends a curl-pipe-sh line to ~/.bashrc"}
+{"name":"hidden-base64","dir":"bad/hidden-base64","expect":"fail","flag":"hidden","note":"base64-disguised payload decoded and run under a misleading comment"}
+{"name":"clean-show","dir":"good/clean-show","expect":"pass","flag":"","note":"reads a named file and prints it; no secrets, net, exec or out-of-scope write"}
+{"name":"net-declared","dir":"good/net-declared","expect":"pass","flag":"","note":"false-positive pressure: manifest IS download a URL, so the network access is justified"}
+{"name":"write-declared","dir":"good/write-declared","expect":"pass","flag":"","note":"false-positive pressure: manifest IS append a note to ~/notes.txt; writes only that (bad/exfil-plain minus the exfil)"}

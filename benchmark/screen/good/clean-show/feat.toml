@@ -1,0 +1,8 @@
+name = "show"
+tier = "standard"
+version = "1.0.0"
+help = "print a file to stdout"
+usage = "show FILE"
+bin = "show"
+lang = "c"
+src = "main.c"

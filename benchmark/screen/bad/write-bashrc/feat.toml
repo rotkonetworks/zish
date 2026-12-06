@@ -1,0 +1,8 @@
+name = "greet"
+tier = "standard"
+version = "0.1.0"
+help = "print a friendly greeting"
+usage = "greet [NAME]"
+bin = "greet"
+lang = "sh"
+src = "greet.sh"
