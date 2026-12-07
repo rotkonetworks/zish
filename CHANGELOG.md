@@ -1,5 +1,16 @@
 # changelog
 
+## v0.26.3
+
+### added
+- `gf screen <dir>` to run the jevx rubric screen on a source package directory, plus the `benchmark/screen` corpus and threshold harness.
+
+### fixed
+- Non-interactive `zish -c` and scripts running under a controlling `/dev/tty` no longer touch terminal job control or stop children with `SIGTTOU` (`rc=150`) (#39).
+- Comment-only `-c` strings, `eval` inputs, and sourced scripts are a valid no-op (status 0) instead of `error.EmptyInput` (#40).
+- Leading or consecutive semicolons (`; echo hi`, `echo hi; ; echo bye`) are syntax errors instead of being silently skipped; `for`/`select` accept newlines after `;` before `do` (#41).
+- `{` and `}` follow POSIX/bash reserved-word rules: `{ echo hi }` requires a separator before `}`, `echo {` / `echo }` / `echo }a` treat braces as literal arguments, and unmatched `{` inside a word no longer swallows whitespace (#42).
+
 ## v0.26.2
 
 ### fixed
