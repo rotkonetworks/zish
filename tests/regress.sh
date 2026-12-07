@@ -1332,6 +1332,26 @@ same_as_bash "function def with newline before {"   $'f()\n{\n  echo hi\n}\nf'
 same_as_bash "function def with compound bodies"    'f() (echo sub); g() if true; then echo ok; fi; f; g'
 same_as_bash "parse error exit status is 2 in eval" 'eval "fi" 2>/dev/null; echo $?'
 
+# Parser (#40, #41, #42): comment-only input is a no-op (not EmptyInput),
+# leading/consecutive semicolons are syntax errors (not empty statements), and
+# '{' / '}' are reserved words (valid as command arguments; `{ echo hi }`
+# needs a separator before '}').
+same_as_bash "comment-only -c is a no-op (#40)"     '# just a comment'
+same_as_bash "multiline comments only (#40)"        $'\n# line 1\n# line 2\n'
+same_as_bash "comment-only eval returns 0 (#40)"    'false; eval "# comment"; echo $?'
+same_as_bash "comment-only sourced file (#40)"      'f=c40.$$; printf "# only a comment\n" > "$f"; . "./$f"; rc=$?; rm -f "$f"; echo "rc=$rc"'
+same_as_bash "unterminated if still errors (#40)"   'if true; then'
+same_as_bash "leading semicolon is syntax error (#41)" '; echo hi'
+same_as_bash "double semicolon gap is syntax error (#41)" 'echo hi; ; echo bye'
+same_as_bash "if leading semicolon errors (#41)"    'if ; then echo hi; fi'
+same_as_bash "if double semicolon errors (#41)"     'if true; ; then echo hi; fi'
+same_as_bash "case arm leading semicolon errors (#41)" 'case a in a) ; ;; esac'
+same_as_bash "for semicolon then newline do (#41)"  $'for x in a b;\ndo echo $x; done'
+same_as_bash "brace group needs separator before } (#42)" '{ echo hi }'
+same_as_bash "brace group after compound needs no ; (#42)" '{ (echo hi) }; { { echo ok; } }'
+same_as_bash "braces as command arguments (#42)"    'echo {; echo }; echo { a }; echo }a; printf "[%s]" {foo bar a{b c; echo'
+same_as_bash "brace glued to word does not close (#42)" '{ echo hi; }a'
+
 # Invocation: same argv to both shells. -c is a boolean flag and the command
 # is the first operand, so options may follow it. Claude Code runs
 # `$SHELL -c -l '<cmd>'`; zish used to take `-l` as the command string.

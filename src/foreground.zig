@@ -153,7 +153,13 @@ pub const Session = struct {
 
     /// Parent side, before fork: acquire the controlling tty and cook it
     /// (canonical input, echo, ISIG) so the child sees a normal terminal.
+    /// Non-interactive shells (`!shell.job_control`) never touch /dev/tty or
+    /// take process-group/terminal ownership — otherwise tcsetpgrp with
+    /// SIGTTOU at SIG_DFL stops every child before it executes (rc=150).
     pub fn begin(shell: *Shell) Session {
+        if (!shell.job_control) {
+            return .{ .shell = shell, .tty = .{ .fd = null, .opened = false }, .is_foreground = false };
+        }
         const tty = TtyCtl.acquire();
         const fg = tty.fd != null and !shell.forked_child;
         if (fg) tty.cooked(shell);
@@ -250,15 +256,16 @@ pub const Session = struct {
         defer guard.end();
 
         var status: u32 = 0;
+        const wait_flags: u32 = if (self.shell.job_control) compat.posix.W.UNTRACED else 0;
         if (rusage) |ru| {
             // wait4 for rusage; retry on EINTR like compat.posix.waitpid does.
             while (true) {
-                const rc = compat.posix.waitRusage(pid, &status, compat.posix.W.UNTRACED, ru);
+                const rc = compat.posix.waitRusage(pid, &status, wait_flags, ru);
                 if (rc >= 0) break;
                 if (std.posix.errno(rc) != .INTR) break;
             }
         } else {
-            const result = compat.posix.waitpid(pid, compat.posix.W.UNTRACED);
+            const result = compat.posix.waitpid(pid, wait_flags);
             status = result.status;
         }
 

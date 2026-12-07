@@ -115,6 +115,18 @@ pub const Parser = struct {
         // prime the parser
         try self.nextToken();
 
+        // Comments are already stripped by the lexer. A script or `-c` string
+        // containing only whitespace/newlines/comments is a valid no-op (status 0
+        // in POSIX/bash), whereas an empty compound body (`if true; then`) stays
+        // a syntax error inside parsecommandlist().
+        while (self.current_token.ty == .NewLine) {
+            try self.nextToken();
+        }
+        if (self.current_token.ty == .Eof) {
+            self.state = .complete;
+            return self.builder.createnode(.list, "", &[_]*const ast.AstNode{}, self.current_token.line, self.current_token.column);
+        }
+
         const root = try self.parsecommandlist();
 
         // parsecommandlist stops on closing tokens (')', '}', 'fi', 'done',
@@ -138,8 +150,8 @@ pub const Parser = struct {
         var commands = try std.ArrayList(*const ast.AstNode).initCapacity(self.builder.arena.allocator(), 32);
 
         while (self.current_token.ty != .Eof) {
-            // skip empty statements
-            if (self.current_token.ty == .Semicolon or self.current_token.ty == .NewLine) {
+            // skip blank lines (leading or consecutive ';' is a syntax error in POSIX/bash)
+            if (self.current_token.ty == .NewLine) {
                 try self.nextToken();
                 continue;
             }
@@ -423,8 +435,8 @@ pub const Parser = struct {
                     try words.append(self.builder.arena.allocator(), word);
                     try self.nextToken();
                 },
-                // keywords can be used as arguments (e.g., "echo done")
-                .Done, .Fi, .Else, .Elif, .Then, .Do, .In, .For, .Select, .While, .Until, .If, .Case, .Esac, .Function => {
+                // reserved words can be used as arguments (e.g., "echo done", "echo {", "echo }")
+                .Done, .Fi, .Else, .Elif, .Then, .Do, .In, .For, .Select, .While, .Until, .If, .Case, .Esac, .Function, .LeftBrace, .RightBrace => {
                     if (words.items.len > 0) {
                         // treat keyword as word when it's an argument
                         const token = self.current_token;
@@ -585,8 +597,8 @@ pub const Parser = struct {
         var commands = try std.ArrayList(*const ast.AstNode).initCapacity(self.builder.arena.allocator(), 8);
 
         while (true) {
-            // skip empty statements
-            while (self.current_token.ty == .Semicolon or self.current_token.ty == .NewLine) {
+            // skip blank lines (leading or consecutive ';' is a syntax error)
+            while (self.current_token.ty == .NewLine) {
                 try self.nextToken();
             }
             if (self.current_token.ty == terminator or self.current_token.ty == .Eof) break;
@@ -730,7 +742,10 @@ pub const Parser = struct {
             // Dupe the header now — the lexer buffer is reused by later tokens.
             const header = try self.builder.arena.allocator().dupe(u8, self.current_token.value);
             try self.nextToken(); // consume the (( )) header
-            if (self.current_token.ty == .Semicolon or self.current_token.ty == .NewLine) {
+            if (self.current_token.ty == .Semicolon) {
+                try self.nextToken();
+            }
+            while (self.current_token.ty == .NewLine) {
                 try self.nextToken();
             }
             if (self.current_token.ty != .Do) return error.UnexpectedToken;
@@ -757,7 +772,10 @@ pub const Parser = struct {
                 const at = try self.builder.createdoublequoted("$@", for_token.line, for_token.column);
                 try values.append(self.builder.arena.allocator(), at);
                 // skip optional separator, then expect 'do'
-                if (self.current_token.ty == .Semicolon or self.current_token.ty == .NewLine) {
+                if (self.current_token.ty == .Semicolon) {
+                    try self.nextToken();
+                }
+                while (self.current_token.ty == .NewLine) {
                     try self.nextToken();
                 }
                 if (self.current_token.ty != .Do) {
@@ -790,7 +808,10 @@ pub const Parser = struct {
         }
 
         // skip optional separator
-        if (self.current_token.ty == .Semicolon or self.current_token.ty == .NewLine) {
+        if (self.current_token.ty == .Semicolon) {
+            try self.nextToken();
+        }
+        while (self.current_token.ty == .NewLine) {
             try self.nextToken();
         }
 
@@ -829,7 +850,10 @@ pub const Parser = struct {
             if (self.current_token.ty == .Semicolon or self.current_token.ty == .NewLine or self.current_token.ty == .Do) {
                 const at = try self.builder.createdoublequoted("$@", select_token.line, select_token.column);
                 try values.append(self.builder.arena.allocator(), at);
-                if (self.current_token.ty == .Semicolon or self.current_token.ty == .NewLine) {
+                if (self.current_token.ty == .Semicolon) {
+                    try self.nextToken();
+                }
+                while (self.current_token.ty == .NewLine) {
                     try self.nextToken();
                 }
                 if (self.current_token.ty != .Do) return error.UnexpectedToken;
@@ -857,7 +881,10 @@ pub const Parser = struct {
         }
 
         // skip optional separator
-        if (self.current_token.ty == .Semicolon or self.current_token.ty == .NewLine) {
+        if (self.current_token.ty == .Semicolon) {
+            try self.nextToken();
+        }
+        while (self.current_token.ty == .NewLine) {
             try self.nextToken();
         }
 
@@ -894,8 +921,8 @@ pub const Parser = struct {
 
         // parse case items until esac
         while (self.current_token.ty != .Esac and self.current_token.ty != .Eof) {
-            // skip whitespace/newlines between items
-            while (self.current_token.ty == .NewLine or self.current_token.ty == .Semicolon) {
+            // skip newlines between items
+            while (self.current_token.ty == .NewLine) {
                 try self.nextToken();
             }
 
@@ -926,7 +953,7 @@ pub const Parser = struct {
     /// there too, so the case arm is the only place that needs this. An empty
     /// `.list` evaluates to status 0, which is what a no-op arm does.
     fn parsecasebody(self: *Self) parsererror!*const ast.AstNode {
-        while (self.current_token.ty == .Semicolon or self.current_token.ty == .NewLine) {
+        while (self.current_token.ty == .NewLine) {
             try self.nextToken();
         }
         if (self.current_token.ty == .DoubleSemi or self.current_token.ty == .Esac) {

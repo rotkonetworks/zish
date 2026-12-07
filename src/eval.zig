@@ -3669,7 +3669,7 @@ pub fn evaluateBackground(shell: *Shell, node: *const ast.AstNode) !u8 {
 
     // add job to table
     const job_id = shell.job_table.addJob(pid, cmd_str, false) catch {
-        if (compat.posix.isatty(compat.posix.STDIN_FILENO)) {
+        if (shell.job_control) {
             var buf: [64]u8 = undefined;
             const line = std.fmt.bufPrint(&buf, "[?] {d}\n", .{pid}) catch return 0;
             compat.writeAll(.stderr(), line) catch {};
@@ -3680,7 +3680,7 @@ pub fn evaluateBackground(shell: *Shell, node: *const ast.AstNode) !u8 {
     // Job notifications are interactive UI, not command output: bash prints
     // them only when interactive, and to stderr. Printing to stdout made
     // `zish -c '( ... ) & wait'` emit "[1] 12345" into the script's output.
-    if (compat.posix.isatty(compat.posix.STDIN_FILENO)) {
+    if (shell.job_control) {
         var buf: [64]u8 = undefined;
         const line = std.fmt.bufPrint(&buf, "[{d}] {d}\n", .{ job_id, pid }) catch return 0;
         compat.writeAll(.stderr(), line) catch {};

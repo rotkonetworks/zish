@@ -717,6 +717,18 @@ def _(sh):
     expect_soon(sh, "fg_restop_78")
 
 
+@test("non-interactive zish -c under a controlling tty does not stop on SIGTTOU")
+def _(sh):
+    # Regression (#39): foreground.Session.begin() opened /dev/tty and ran
+    # setpgid -> tcsetpgrp even in non-interactive `zish -c` (where SIGTTOU
+    # stays SIG_DFL), immediately stopping every child with SIGTTOU (rc=150).
+    zish_bin = os.path.abspath(ZISH)
+    sh.sendline(f'"{zish_bin}" -c \'(echo sub_$((11 * 3)))\'; echo "rc=$?"')
+    out = expect_soon(sh, "sub_33", timeout=8)
+    assert "rc=0" in out, f"non-interactive zish -c failed under tty: {out[-300:]!r}"
+    assert "Stopped" not in out, f"non-interactive zish -c stopped on SIGTTOU: {out[-300:]!r}"
+
+
 # ---------------------------------------------------------------------------
 print("\nline editor")
 # ---------------------------------------------------------------------------

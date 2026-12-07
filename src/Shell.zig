@@ -229,6 +229,11 @@ exec_depth: u16 = 0,
 // overflowed the stack (a segfault, not an error). bash calls the limit
 // EXPR_NEST_MAX and reports "expression recursion level exceeded".
 arith_depth: u16 = 0,
+// True once Shell.run() has installed interactive job-control signal handlers
+// (SIGTTOU/SIGTTIN/SIGTSTP ignored). Non-interactive invocations (`zish -c`,
+// scripts) leave this false so foreground.Session never touches /dev/tty or
+// calls tcsetpgrp with SIGTTOU at SIG_DFL.
+job_control: bool = false,
 // True in a process that is already a forked child of the interactive shell
 // (pipeline stage, subshell, background job). Drives two decisions: a subshell
 // need not fork again, and a forked child must not take the terminal.
@@ -616,6 +621,7 @@ pub fn run(self: *Shell) !void {
 
     // setup job control signal handlers (ignore SIGTTIN/SIGTTOU)
     setupJobControlSignals();
+    self.job_control = true;
 
     // initialize terminal dimensions
     const initial_size = self.getTerminalSize();

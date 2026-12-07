@@ -622,26 +622,39 @@ pub const Lexer = struct {
                         },
                         '{' => {
                             // Check if this is a brace expansion pattern {a,b} or {1..5}
-                            // vs command grouping { cmd; }
+                            // vs command grouping { cmd; } vs a plain word starting with '{'
                             if (self.isBraceExpansion()) {
                                 self.brace_depth = 1;
                                 self.state = .word;
                                 _ = self.advance();
                             } else if (self.peekN(1)) |nxt| {
-                                // "{ " (brace + blank) opens a command group.
-                                // "{" glued to other characters is a literal word
-                                // — e.g. find's {} placeholder, or a bare {}.
-                                if (nxt == ' ' or nxt == '\t' or nxt == '\n') {
+                                // Standalone '{' (followed by whitespace or a real shell
+                                // operator) is the LeftBrace reserved word. '{' glued to
+                                // word characters (`{}`, `{foo`, `{x,"y z"}`) starts a word;
+                                // advance past '{' so `.word` does not treat an unmatched
+                                // '{' as an unclosed brace expansion that swallows spaces.
+                                if (!continuesWordAfterQuote(nxt)) {
                                     _ = self.advance();
                                     return self.makeTokenValue(.LeftBrace, "{");
                                 }
-                                self.state = .word; // lex the whole word (re-reads '{')
+                                _ = self.advance();
+                                self.state = .word;
                             } else {
                                 _ = self.advance();
                                 return self.makeTokenValue(.LeftBrace, "{");
                             }
                         },
                         '}' => {
+                            // Standalone '}' (followed by EOF, whitespace, or a real
+                            // shell operator — not another word char or '}') is the
+                            // RightBrace reserved word. Otherwise it starts a word
+                            // (e.g. `}a`, `}}`).
+                            if (self.peekN(1)) |nxt| {
+                                if (continuesWordAfterQuote(nxt)) {
+                                    self.state = .word;
+                                    continue;
+                                }
+                            }
                             _ = self.advance();
                             return self.makeTokenValue(.RightBrace, "}");
                         },
@@ -779,7 +792,7 @@ pub const Lexer = struct {
 
                     // Handle braces within words (for brace expansion)
                     if (ch == '{') {
-                        self.brace_depth += 1;
+                        if (self.isBraceExpansion()) self.brace_depth += 1;
                         if (self.use_buf) self.bufAppend(ch);
                         _ = self.advance();
                         continue;
