@@ -1,5 +1,12 @@
 # changelog
 
+## v0.26.4
+
+### fixed
+- `type FUNC` prints `<name> is a function` followed by the formatted function definition, matching bash (#32).
+- `hash` with no arguments matches bash's `hits`/`command` table format (with per-command execution hit counts) and `hash: hash table empty` message (#33).
+- Decoded `$'\x01'`..`$'\x05'` control bytes inside mixed words (`x$'\x01'y`, assignments, `echo`, `[[ == ]]`, alias rewrites) no longer collide with internal lexer sentinels (#34).
+
 ## v0.26.3
 
 ### added
