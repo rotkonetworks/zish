@@ -12,6 +12,7 @@ const lexer = @import("lexer.zig");
 // Re-exported escaped-literal sentinels (defined in the lexer) for use by eval.
 pub const LIT_DOLLAR = lexer.LIT_DOLLAR;
 pub const LIT_BACKTICK = lexer.LIT_BACKTICK;
+pub const LIT_CTRL = lexer.LIT_CTRL;
 const parser = @import("parser.zig");
 const ast = @import("ast.zig");
 const glob = @import("glob.zig");
@@ -43,6 +44,11 @@ const InsertAtPosition = input_mod.InsertAtPosition;
 const VimModeAction = input_mod.VimModeAction;
 const Action = input_mod.Action;
 const CycleDirection = input_mod.CycleDirection;
+
+pub const PathCacheEntry = struct {
+    path: []const u8,
+    hits: usize = 0,
+};
 
 // Control key constants
 const CTRL_C = input_mod.CTRL_C;
@@ -313,8 +319,8 @@ stdout_writer: std.Io.File.Writer,
 stderr_writer: std.Io.File.Writer,
 log_file: ?std.Io.File = null,
 
-// PATH lookup cache - maps command name -> full path
-path_cache: std.StringHashMap([]const u8),
+// PATH lookup cache - maps command name -> cached path + hit count
+path_cache: std.StringHashMap(PathCacheEntry),
 
 pub fn init(allocator: std.mem.Allocator) !*Shell {
     return initWithOptions(allocator, true);
@@ -372,7 +378,7 @@ fn initWithOptions(allocator: std.mem.Allocator, load_config: bool) !*Shell {
         // diagnostics must reach the terminal immediately and must not sit in a
         // buffer that a redirect or `2>` never flushes.
         .stderr_writer = std.Io.File.Writer.initStreaming(std.Io.File.stderr(), compat.io(), &.{}),
-        .path_cache = std.StringHashMap([]const u8).init(allocator),
+        .path_cache = std.StringHashMap(PathCacheEntry).init(allocator),
         .job_table = jobs.JobTable.init(allocator),
     };
 
@@ -462,7 +468,7 @@ pub fn deinit(self: *Shell) void {
     var path_it = self.path_cache.iterator();
     while (path_it.next()) |entry| {
         self.allocator.free(entry.key_ptr.*);
-        self.allocator.free(entry.value_ptr.*);
+        self.allocator.free(entry.value_ptr.path);
     }
     self.path_cache.deinit();
 
@@ -539,7 +545,8 @@ pub fn lookupCommand(self: *Shell, cmd_name: []const u8) ?[]const u8 {
     }
 
     // check cache first
-    if (self.path_cache.get(cmd_name)) |cached_path| {
+    if (self.path_cache.get(cmd_name)) |cached| {
+        const cached_path = cached.path;
         // verify file still exists and is executable
         const file = if (std.fs.path.isAbsolute(cached_path))
             std.Io.Dir.openFileAbsolute(compat.io(), cached_path, .{})
@@ -552,13 +559,27 @@ pub fn lookupCommand(self: *Shell, cmd_name: []const u8) ?[]const u8 {
             // file no longer exists, remove from cache
             if (self.path_cache.fetchRemove(cmd_name)) |kv| {
                 self.allocator.free(kv.key);
-                self.allocator.free(kv.value);
+                self.allocator.free(kv.value.path);
             }
             return self.searchPath(cmd_name);
         }
     }
 
     return self.searchPath(cmd_name);
+}
+
+/// Increment the execution hit count for a cached command (for `hash`).
+pub fn recordCommandHit(self: *Shell, cmd_name: []const u8) void {
+    if (self.path_cache.getPtr(cmd_name)) |entry| {
+        entry.hits += 1;
+    }
+}
+
+/// Reset hit count to 0 for `hash NAME` (bash resets hits on explicit hash).
+pub fn resetCommandHit(self: *Shell, cmd_name: []const u8) void {
+    if (self.path_cache.getPtr(cmd_name)) |entry| {
+        entry.hits = 0;
+    }
 }
 
 fn searchPath(self: *Shell, cmd_name: []const u8) ?[]const u8 {
@@ -598,7 +619,7 @@ fn searchPath(self: *Shell, cmd_name: []const u8) ?[]const u8 {
             return null;
         };
 
-        self.path_cache.put(key_copy, full_path) catch {
+        self.path_cache.put(key_copy, .{ .path = full_path, .hits = 0 }) catch {
             self.allocator.free(key_copy);
             self.allocator.free(full_path);
             return null;
@@ -1678,6 +1699,7 @@ const expansion_char_table: [256]bool = blk: {
     table[lexer.LIT_BACKTICK] = true;
     table[lexer.QUOTE_BEGIN] = true;
     table[lexer.QUOTE_END] = true;
+    table[lexer.LIT_CTRL] = true;
     break :blk table;
 };
 

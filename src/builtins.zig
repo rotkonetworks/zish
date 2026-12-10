@@ -1759,8 +1759,13 @@ fn typeCmd(shell: *Shell, args: []const []const u8) !u8 {
             continue;
         }
 
-        if (shell.functions.get(name)) |_| {
-            try shell.stdout().print("{s} is a shell function\n", .{name});
+        if (shell.functions.get(name)) |body| {
+            const eval_mod = @import("eval.zig");
+            try shell.stdout().print("{s} is a function\n", .{name});
+            var buf: std.ArrayListUnmanaged(u8) = .empty;
+            defer buf.deinit(shell.allocator);
+            try eval_mod.formatFunctionDef(shell.allocator, &buf, name, body);
+            try shell.stdout().writeAll(buf.items);
             continue;
         }
 
@@ -1855,9 +1860,14 @@ fn shopt(shell: *Shell, args: []const []const u8) !u8 {
 
 fn hash(shell: *Shell, args: []const []const u8) !u8 {
     if (args.len < 2) {
+        if (shell.path_cache.count() == 0) {
+            try shell.stdout().writeAll("hash: hash table empty\n");
+            return 0;
+        }
+        try shell.stdout().writeAll("hits\tcommand\n");
         var iter = shell.path_cache.iterator();
         while (iter.next()) |entry| {
-            try shell.stdout().print("{s}={s}\n", .{ entry.key_ptr.*, entry.value_ptr.* });
+            try shell.stdout().print("{d:>4}\t{s}\n", .{ entry.value_ptr.hits, entry.value_ptr.path });
         }
         return 0;
     }
@@ -1867,7 +1877,7 @@ fn hash(shell: *Shell, args: []const []const u8) !u8 {
         var iter = shell.path_cache.iterator();
         while (iter.next()) |entry| {
             shell.allocator.free(entry.key_ptr.*);
-            shell.allocator.free(entry.value_ptr.*);
+            shell.allocator.free(entry.value_ptr.path);
         }
         shell.path_cache.clearRetainingCapacity();
         return 0;
@@ -1881,6 +1891,8 @@ fn hash(shell: *Shell, args: []const []const u8) !u8 {
         if (shell.lookupCommand(name) == null) {
             try shell.stderr().print("hash: {s}: not found\n", .{name});
             status = 1;
+        } else {
+            shell.resetCommandHit(name);
         }
     }
     return status;

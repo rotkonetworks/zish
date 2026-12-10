@@ -550,7 +550,8 @@ fn hasCommandSubstitution(input: []const u8) bool {
 fn expandVariableFast(shell: *Shell, input: []const u8, dest: *[256]u8) !usize {
     // Escaped-literal sentinels need translating; defer to the full expander.
     if (std.mem.indexOfScalar(u8, input, Shell.LIT_DOLLAR) != null or
-        std.mem.indexOfScalar(u8, input, Shell.LIT_BACKTICK) != null)
+        std.mem.indexOfScalar(u8, input, Shell.LIT_BACKTICK) != null or
+        std.mem.indexOfScalar(u8, input, Shell.LIT_CTRL) != null)
     {
         return error.BufferTooSmall;
     }
@@ -1413,6 +1414,7 @@ pub fn evaluateCommand(shell: *Shell, node: *const ast.AstNode) !u8 {
 
     // use cached path lookup for faster execution
     if (shell.lookupCommand(cmd_name)) |full_path| {
+        shell.recordCommandHit(cmd_name);
         // dupe first; only free the original and replace on success
         // (freeing first would leave items[0] dangling for the cleanup defer)
         if (shell.allocator.dupeSentinel(u8, full_path, 0)) |duped| {
@@ -1547,9 +1549,9 @@ fn needsExpansion(node: *const ast.AstNode) bool {
     for (node.children) |child| {
         for (child.value) |c| {
             if (c == '$' or c == '`' or c == '*' or c == '?' or c == '[' or c == '~') return true;
-            // Lexer sentinels (quoted regions, escaped $ and `) must be
-            // resolved by expansion before they reach an argv.
-            if (c == QB or c == QE or c == Shell.LIT_DOLLAR or c == Shell.LIT_BACKTICK) return true;
+            // Lexer sentinels (quoted regions, escaped $, ` and control bytes)
+            // must be resolved by expansion before they reach an argv.
+            if (c == QB or c == QE or c == Shell.LIT_DOLLAR or c == Shell.LIT_BACKTICK or c == Shell.LIT_CTRL) return true;
         }
     }
     return false;
@@ -3308,11 +3310,15 @@ fn walkWord(fb: *FieldBuilder, text: []const u8, quoted: bool, raw: bool) anyerr
         } else if (c == Shell.LIT_BACKTICK) {
             try fb.lit("`", true);
             i += 1;
+        } else if (c == Shell.LIT_CTRL and i + 1 < text.len) {
+            const b = [1]u8{text[i + 1] -% 0x40};
+            try fb.lit(&b, true);
+            i += 2;
         } else {
             const start = i;
             while (i < text.len) : (i += 1) {
                 const d = text[i];
-                if (d == QB or d == QE or d == '$' or d == '`' or d == Shell.LIT_DOLLAR or d == Shell.LIT_BACKTICK) break;
+                if (d == QB or d == QE or d == '$' or d == '`' or d == Shell.LIT_DOLLAR or d == Shell.LIT_BACKTICK or d == Shell.LIT_CTRL) break;
                 if (raw and !quoted and (d == '\'' or d == '"' or d == '\\')) break;
             }
             // Unquoted literal blanks in a `${x-word}` operand separate
@@ -4199,6 +4205,15 @@ fn appendWordSource(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u
                 switch (c) {
                     Shell.LIT_DOLLAR => try buf.appendSlice(allocator, "\\$"),
                     Shell.LIT_BACKTICK => try buf.appendSlice(allocator, "\\`"),
+                    Shell.LIT_CTRL => {
+                        if (i + 1 < v.len) {
+                            var esc: [8]u8 = undefined;
+                            const s = std.fmt.bufPrint(&esc, "$'\\x{x:0>2}'", .{v[i + 1] -% 0x40}) catch "";
+                            try buf.appendSlice(allocator, s);
+                            i += 2;
+                            continue;
+                        }
+                    },
                     QE => {},
                     else => try buf.append(allocator, c),
                 }
@@ -4209,15 +4224,269 @@ fn appendWordSource(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u
 }
 
 /// The body of a double-quoted region as source: `"` and `\` escaped, the
-/// escaped-literal sentinels as `\$` / `\``, expansions left as written.
+/// escaped-literal sentinels as `\$` / `\``, control-byte escapes via `$'\xNN'`,
+/// expansions left as written.
 fn appendDqBody(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), body: []const u8) !void {
-    for (body) |c| switch (c) {
-        '"' => try buf.appendSlice(allocator, "\\\""),
-        '\\' => try buf.appendSlice(allocator, "\\\\"),
-        Shell.LIT_DOLLAR => try buf.appendSlice(allocator, "\\$"),
-        Shell.LIT_BACKTICK => try buf.appendSlice(allocator, "\\`"),
-        else => try buf.append(allocator, c),
+    var i: usize = 0;
+    while (i < body.len) : (i += 1) {
+        switch (body[i]) {
+            '"' => try buf.appendSlice(allocator, "\\\""),
+            '\\' => try buf.appendSlice(allocator, "\\\\"),
+            Shell.LIT_DOLLAR => try buf.appendSlice(allocator, "\\$"),
+            Shell.LIT_BACKTICK => try buf.appendSlice(allocator, "\\`"),
+            Shell.LIT_CTRL => {
+                if (i + 1 < body.len) {
+                    var esc: [10]u8 = undefined;
+                    const s = std.fmt.bufPrint(&esc, "\"$'\\x{x:0>2}'\"", .{body[i + 1] -% 0x40}) catch "";
+                    try buf.appendSlice(allocator, s);
+                    i += 1;
+                }
+            },
+            else => try buf.append(allocator, body[i]),
+        }
+    }
+}
+
+fn appendIndent(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), level: usize) !void {
+    for (0..level) |_| try buf.appendSlice(allocator, "    ");
+}
+
+fn appendAssignmentSource(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), node: *const ast.AstNode) !void {
+    if (node.children.len < 2) return;
+    try buf.appendSlice(allocator, node.children[0].value);
+    try buf.append(allocator, '=');
+    // Assignment RHS is stored in a .string child node with raw lexer text
+    // (preserving any mixed-word sentinels); emit it with word rules so plain
+    // `x=1` prints `x=1` rather than `x='1'`.
+    const rhs = ast.AstNode{
+        .node_type = .word,
+        .value = node.children[1].value,
+        .children = &.{},
+        .line = node.children[1].line,
+        .column = node.children[1].column,
     };
+    try appendWordSource(allocator, buf, &rhs);
+}
+
+/// Format a stored shell function definition in bash's `type FUNC` style:
+///
+///     name () 
+///     { 
+///         <body>
+///     }
+pub fn formatFunctionDef(
+    allocator: std.mem.Allocator,
+    buf: *std.ArrayListUnmanaged(u8),
+    name: []const u8,
+    body: *const ast.AstNode,
+) !void {
+    try buf.appendSlice(allocator, name);
+    try buf.appendSlice(allocator, " () \n{ \n");
+    const inner = if (body.node_type == .list and body.children.len == 1) body.children[0] else body;
+    try formatBlock(allocator, buf, inner, 1, false);
+    try buf.appendSlice(allocator, "\n}\n");
+}
+
+fn formatBlock(
+    allocator: std.mem.Allocator,
+    buf: *std.ArrayListUnmanaged(u8),
+    node: *const ast.AstNode,
+    indent: usize,
+    trailing_semi: bool,
+) std.mem.Allocator.Error!void {
+    if (node.node_type == .list) {
+        for (node.children, 0..) |child, i| {
+            if (i > 0) try buf.append(allocator, '\n');
+            const is_last = i + 1 == node.children.len;
+            try formatBlock(allocator, buf, child, indent, if (is_last) trailing_semi else true);
+        }
+        return;
+    }
+    try appendIndent(allocator, buf, indent);
+    try formatNode(allocator, buf, node, indent);
+    if (trailing_semi and node.node_type != .background) {
+        try buf.append(allocator, ';');
+    }
+}
+
+fn formatNode(
+    allocator: std.mem.Allocator,
+    buf: *std.ArrayListUnmanaged(u8),
+    node: *const ast.AstNode,
+    indent: usize,
+) std.mem.Allocator.Error!void {
+    switch (node.node_type) {
+        .command => {
+            for (node.children, 0..) |child, i| {
+                if (i > 0) try buf.append(allocator, ' ');
+                if (child.node_type == .assignment) {
+                    try appendAssignmentSource(allocator, buf, child);
+                } else {
+                    try appendWordSource(allocator, buf, child);
+                }
+            }
+        },
+        .assignment => try appendAssignmentSource(allocator, buf, node),
+        .list => {
+            for (node.children, 0..) |child, i| {
+                if (i > 0) try buf.appendSlice(allocator, "; ");
+                try formatNode(allocator, buf, child, indent);
+            }
+        },
+        .pipeline => {
+            for (node.children, 0..) |child, i| {
+                if (i > 0) try buf.appendSlice(allocator, " | ");
+                try formatNode(allocator, buf, child, indent);
+            }
+        },
+        .logical_and => {
+            if (node.children.len >= 2) {
+                try formatNode(allocator, buf, node.children[0], indent);
+                try buf.appendSlice(allocator, " && ");
+                try formatNode(allocator, buf, node.children[1], indent);
+            }
+        },
+        .logical_or => {
+            if (node.children.len >= 2) {
+                try formatNode(allocator, buf, node.children[0], indent);
+                try buf.appendSlice(allocator, " || ");
+                try formatNode(allocator, buf, node.children[1], indent);
+            }
+        },
+        .negate => {
+            try buf.appendSlice(allocator, "! ");
+            if (node.children.len >= 1) try formatNode(allocator, buf, node.children[0], indent);
+        },
+        .background => {
+            if (node.children.len >= 1) try formatNode(allocator, buf, node.children[0], indent);
+            try buf.appendSlice(allocator, " &");
+        },
+        .redirect => {
+            if (node.children.len >= 2) {
+                try formatNode(allocator, buf, node.children[0], indent);
+                try buf.append(allocator, ' ');
+                try buf.appendSlice(allocator, node.value);
+                if (node.children[1].value.len > 0) {
+                    try buf.append(allocator, ' ');
+                    try appendWordSource(allocator, buf, node.children[1]);
+                }
+            }
+        },
+        .subshell => {
+            try buf.appendSlice(allocator, "( ");
+            if (node.children.len >= 1) try formatNode(allocator, buf, node.children[0], indent);
+            try buf.appendSlice(allocator, " )");
+        },
+        .if_statement => {
+            if (node.children.len >= 2) {
+                try buf.appendSlice(allocator, "if ");
+                try formatNode(allocator, buf, node.children[0], indent);
+                try buf.appendSlice(allocator, "; then\n");
+                try formatBlock(allocator, buf, node.children[1], indent + 1, true);
+                if (node.children.len >= 3) {
+                    const els = node.children[2];
+                    if (els.node_type == .if_statement) {
+                        try buf.append(allocator, '\n');
+                        try appendIndent(allocator, buf, indent);
+                        try buf.appendSlice(allocator, "el");
+                        try formatNode(allocator, buf, els, indent);
+                        return;
+                    }
+                    try buf.append(allocator, '\n');
+                    try appendIndent(allocator, buf, indent);
+                    try buf.appendSlice(allocator, "else\n");
+                    try formatBlock(allocator, buf, els, indent + 1, true);
+                }
+                try buf.append(allocator, '\n');
+                try appendIndent(allocator, buf, indent);
+                try buf.appendSlice(allocator, "fi");
+            }
+        },
+        .while_loop, .until_loop => {
+            if (node.children.len >= 2) {
+                try buf.appendSlice(allocator, if (node.node_type == .while_loop) "while " else "until ");
+                try formatNode(allocator, buf, node.children[0], indent);
+                try buf.appendSlice(allocator, "; do\n");
+                try formatBlock(allocator, buf, node.children[1], indent + 1, true);
+                try buf.append(allocator, '\n');
+                try appendIndent(allocator, buf, indent);
+                try buf.appendSlice(allocator, "done");
+            }
+        },
+        .for_loop, .select_loop => {
+            if (node.children.len >= 2) {
+                try buf.appendSlice(allocator, if (node.node_type == .for_loop) "for " else "select ");
+                try appendWordSource(allocator, buf, node.children[0]);
+                try buf.appendSlice(allocator, " in");
+                for (node.children[1 .. node.children.len - 1]) |val| {
+                    try buf.append(allocator, ' ');
+                    try appendWordSource(allocator, buf, val);
+                }
+                try buf.appendSlice(allocator, ";\n");
+                try appendIndent(allocator, buf, indent);
+                try buf.appendSlice(allocator, "do\n");
+                try formatBlock(allocator, buf, node.children[node.children.len - 1], indent + 1, true);
+                try buf.append(allocator, '\n');
+                try appendIndent(allocator, buf, indent);
+                try buf.appendSlice(allocator, "done");
+            }
+        },
+        .c_for_loop => {
+            if (node.children.len >= 1) {
+                try buf.appendSlice(allocator, "for ((");
+                try buf.appendSlice(allocator, node.value);
+                try buf.appendSlice(allocator, "))\n");
+                try appendIndent(allocator, buf, indent);
+                try buf.appendSlice(allocator, "do\n");
+                try formatBlock(allocator, buf, node.children[0], indent + 1, true);
+                try buf.append(allocator, '\n');
+                try appendIndent(allocator, buf, indent);
+                try buf.appendSlice(allocator, "done");
+            }
+        },
+        .arith_command => {
+            try buf.appendSlice(allocator, "(( ");
+            try buf.appendSlice(allocator, std.mem.trim(u8, node.value, " \t"));
+            try buf.appendSlice(allocator, " ))");
+        },
+        .case_statement => {
+            if (node.children.len >= 1) {
+                try buf.appendSlice(allocator, "case ");
+                try appendWordSource(allocator, buf, node.children[0]);
+                try buf.appendSlice(allocator, " in ");
+                for (node.children[1..]) |item| {
+                    if (item.node_type != .case_item or item.children.len < 2) continue;
+                    try buf.append(allocator, '\n');
+                    try appendIndent(allocator, buf, indent + 1);
+                    for (item.children[1..], 0..) |pat, pi| {
+                        if (pi > 0) try buf.appendSlice(allocator, " | ");
+                        try appendWordSource(allocator, buf, pat);
+                    }
+                    try buf.appendSlice(allocator, ")\n");
+                    if (item.children[0].node_type != .list or item.children[0].children.len > 0) {
+                        try formatBlock(allocator, buf, item.children[0], indent + 2, false);
+                        try buf.append(allocator, '\n');
+                    }
+                    try appendIndent(allocator, buf, indent + 1);
+                    try buf.appendSlice(allocator, ";;");
+                }
+                try buf.append(allocator, '\n');
+                try appendIndent(allocator, buf, indent);
+                try buf.appendSlice(allocator, "esac");
+            }
+        },
+        .test_expression => {
+            try buf.appendSlice(allocator, "[[ ");
+            try serializeTestInner(allocator, buf, node);
+            try buf.appendSlice(allocator, " ]]");
+        },
+        .function_def => {
+            if (node.children.len >= 1) {
+                try formatFunctionDef(allocator, buf, node.value, node.children[0]);
+            }
+        },
+        else => try appendWordSource(allocator, buf, node),
+    }
 }
 
 fn serializeAst(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), node: *const ast.AstNode) !void {

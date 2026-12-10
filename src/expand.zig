@@ -903,6 +903,10 @@ pub fn allocOpt(sh: *Shell, input: []const u8, expand_tilde: bool) ![]const u8 {
             // Escaped '`' - emit literally, do not run as command substitution.
             try result.append(sh.allocator, '`');
             i += 1;
+        } else if (input[i] == lexer.LIT_CTRL and i + 1 < input.len) {
+            // Escaped literal control byte 0x01..0x05 from mixed-word $'...'.
+            try result.append(sh.allocator, input[i + 1] -% 0x40);
+            i += 2;
         } else {
             try result.append(sh.allocator, input[i]);
             i += 1;

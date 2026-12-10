@@ -19,6 +19,12 @@ pub const LIT_BACKTICK: u8 = 0x02;
 pub const QUOTE_BEGIN: u8 = 0x03;
 pub const QUOTE_END: u8 = 0x04;
 
+// Escape prefix for literal control bytes 0x01..0x05 decoded from `$'...'`
+// inside a mixed word: `(LIT_CTRL, b + 0x40)` ('A'..'E'). Shifting by 0x40
+// ensures the payload byte never itself equals any sentinel (so scans like
+// `indexOfScalarPos(..., QUOTE_END)` can never stop prematurely).
+pub const LIT_CTRL: u8 = 0x05;
+
 pub const TokenType = enum {
     Word,
     String,              // quoted string content (for highlighting)
@@ -1266,10 +1272,35 @@ pub const Lexer = struct {
                             return self.makeToken(.String);
                         }
                         // In a mixed word the decoded text is literal: its '$'
-                        // and '`' are not expansions, and the region is quoted
-                        // for splitting and globbing.
-                        for (self.buf[self.buf_idx][self.dsq_mark..self.buf_len]) |*b| {
-                            if (b.* == '$') b.* = LIT_DOLLAR else if (b.* == '`') b.* = LIT_BACKTICK;
+                        // and '`' are not expansions, the region is quoted for
+                        // splitting/globbing, and any decoded control byte in
+                        // 0x01..0x05 is escaped as `(LIT_CTRL, byte + 0x40)` so
+                        // it cannot collide with the internal sentinels.
+                        const buf = self.buf[self.buf_idx];
+                        var extra: usize = 0;
+                        for (buf[self.dsq_mark..self.buf_len]) |byte| {
+                            if (byte >= LIT_DOLLAR and byte <= LIT_CTRL) extra += 1;
+                        }
+                        if (extra > 0 and self.buf_len + extra <= buf.len) {
+                            var src_i = self.buf_len;
+                            var dst_i = self.buf_len + extra;
+                            self.buf_len = dst_i;
+                            while (src_i > self.dsq_mark) {
+                                src_i -= 1;
+                                const byte = buf[src_i];
+                                if (byte >= LIT_DOLLAR and byte <= LIT_CTRL) {
+                                    dst_i -= 2;
+                                    buf[dst_i] = LIT_CTRL;
+                                    buf[dst_i + 1] = byte + 0x40;
+                                } else {
+                                    dst_i -= 1;
+                                    buf[dst_i] = if (byte == '$') LIT_DOLLAR else if (byte == '`') LIT_BACKTICK else byte;
+                                }
+                            }
+                        } else {
+                            for (buf[self.dsq_mark..self.buf_len]) |*b| {
+                                if (b.* == '$') b.* = LIT_DOLLAR else if (b.* == '`') b.* = LIT_BACKTICK;
+                            }
                         }
                         self.bufAppend(QUOTE_END);
                         if (self.peek()) |next| {

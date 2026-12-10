@@ -1352,6 +1352,19 @@ same_as_bash "brace group after compound needs no ; (#42)" '{ (echo hi) }; { { e
 same_as_bash "braces as command arguments (#42)"    'echo {; echo }; echo { a }; echo }a; printf "[%s]" {foo bar a{b c; echo'
 same_as_bash "brace glued to word does not close (#42)" '{ echo hi; }a'
 
+# Remaining bash disparities (#32, #33, #34): type FUNC prints the function body,
+# bare `hash` matches bash's hits/command table and empty message, and decoded
+# $'\x01'..$'\x05' bytes inside mixed words do not collide with lexer sentinels.
+same_as_bash "type FUNC prints simple body (#32)"    'f() { echo hi; }; type f'
+same_as_bash "type FUNC prints compound body (#32)"  'f() { echo a; if true; then echo b | tr b c; else echo d; fi; }; type f'
+same_as_bash "type FUNC prints loops and case (#32)" 'f() { for i in 1 2; do echo $i; done; case a in a) echo x;; *) echo y;; esac; }; type f'
+same_as_bash "type FUNC prints subshell body (#32)"  'f() (echo sub); type f'
+same_as_bash "hash empty and table format (#33)"     'hash -r; hash; hash ls; hash; ls /dev/null >/dev/null; ls /dev/null >/dev/null; hash; hash ls; hash'
+same_as_bash "mixed \$'\\x01'..\$'\\x05' bytes (#34)" 'printf %s x$'\''\x01\x02\x03\x04\x05'\''y $'\''\x01'\''a b$'\''\x04'\'' | od -An -tx1'
+same_as_bash "mixed \$'\\x01' in var, echo, [[ ]] (#34)" 'v=x$'\''\x01\x02\x03\x04\x05'\''y; printf %s "$v" | od -An -tx1; echo x$'\''\x01\x04'\''y | od -An -tx1; [[ x$'\''\x01'\''y == x$'\''\x01'\''y ]] && echo ok'
+same_as_bash "mixed \$'\\x01' through alias rewrite (#34)" 'shopt -s expand_aliases; alias e=printf
+e "%s" x$'\''\x01\x02\x03\x04\x05'\''y | od -An -tx1'
+
 # Invocation: same argv to both shells. -c is a boolean flag and the command
 # is the first operand, so options may follow it. Claude Code runs
 # `$SHELL -c -l '<cmd>'`; zish used to take `-l` as the command string.
