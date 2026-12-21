@@ -5,6 +5,7 @@ const std = @import("std");
 const compat = @import("compat.zig");
 const posix = compat.posix;
 const Shell = @import("Shell.zig");
+const unicode = @import("unicode.zig");
 
 pub const PromptInfo = struct {
     slice: []const u8,
@@ -14,19 +15,20 @@ pub const PromptInfo = struct {
 // Expand a bash-style PS1 string into `buf`, honouring the common backslash
 // escapes. `\[` / `\]` mark non-printing regions whose bytes are emitted but
 // excluded from the visible-width count. Returns the rendered prompt.
-fn expandPS1(self: *Shell, ps1: []const u8, buf: *[256]u8) PromptInfo {
+fn expandPS1(allocator: std.mem.Allocator, ps1: []const u8, buf: *[256]u8) PromptInfo {
     var len: usize = 0;
     var visible: u16 = 0;
     var nonprint = false; // inside a \[ ... \] region
 
     const put = struct {
         fn f(b: *[256]u8, l: *usize, v: *u16, np: bool, s: []const u8) void {
-            for (s) |c| {
-                if (l.* >= b.len) return;
-                b[l.*] = c;
-                l.* += 1;
-                if (!np and c != 0x1b) v.* += 1;
-            }
+            const avail = b.len -| l.*;
+            if (avail == 0 or s.len == 0) return;
+            const take = if (s.len > avail) unicode.utf8FloorBoundary(s, avail) else s.len;
+            if (take == 0) return;
+            @memcpy(b[l.* .. l.* + take], s[0..take]);
+            l.* += take;
+            if (!np) v.* +|= @intCast(unicode.visibleWidthAnsi(s[0..take]));
         }
     }.f;
 
@@ -34,12 +36,15 @@ fn expandPS1(self: *Shell, ps1: []const u8, buf: *[256]u8) PromptInfo {
     while (i < ps1.len) {
         const c = ps1[i];
         if (c != '\\') {
-            // count visible bytes, but not ANSI escape bodies
-            if (len >= buf.len) break;
-            buf[len] = c;
-            len += 1;
-            if (!nonprint and c != 0x1b) visible += 1;
-            i += 1;
+            if (c == 0x1b) {
+                const next = unicode.skipEscape(ps1, i);
+                put(buf, &len, &visible, true, ps1[i..next]);
+                i = next;
+                continue;
+            }
+            const clen = unicode.utf8CharLen(ps1, i);
+            put(buf, &len, &visible, nonprint, ps1[i .. i + clen]);
+            i += clen;
             continue;
         }
         // backslash escape
@@ -58,15 +63,15 @@ fn expandPS1(self: *Shell, ps1: []const u8, buf: *[256]u8) PromptInfo {
             'r' => put(buf, &len, &visible, nonprint, "\r"),
             't' => { // HH:MM:SS (UTC)
                 var tb: [16]u8 = undefined;
-                put(buf, &len, &visible, nonprint, ps1Time(self, &tb));
+                put(buf, &len, &visible, nonprint, ps1Time(&tb));
             },
             'd' => { // Weekday Mon DD (UTC)
                 var db: [32]u8 = undefined;
-                put(buf, &len, &visible, nonprint, ps1Date(self, &db));
+                put(buf, &len, &visible, nonprint, ps1Date(&db));
             },
             'u' => {
-                const user = compat.getEnvVarOwned(self.allocator, "USER") catch "";
-                defer if (user.len > 0) self.allocator.free(user);
+                const user = compat.getEnvVarOwned(allocator, "USER") catch "";
+                defer if (user.len > 0) allocator.free(user);
                 put(buf, &len, &visible, nonprint, user);
             },
             'h', 'H' => {
@@ -81,8 +86,8 @@ fn expandPS1(self: *Shell, ps1: []const u8, buf: *[256]u8) PromptInfo {
             'w', 'W' => {
                 var cwd_buf: [256]u8 = undefined;
                 const cwd = posix.getcwd(&cwd_buf) catch "?";
-                const home = compat.getEnvVarOwned(self.allocator, "HOME") catch null;
-                defer if (home) |h| self.allocator.free(h);
+                const home = compat.getEnvVarOwned(allocator, "HOME") catch null;
+                defer if (home) |h| allocator.free(h);
                 if (e == 'w') {
                     var pb: [256]u8 = undefined;
                     const disp = if (home) |h| dblk: {
@@ -119,8 +124,7 @@ fn expandPS1(self: *Shell, ps1: []const u8, buf: *[256]u8) PromptInfo {
     return .{ .slice = buf[0..len], .visible_len = visible };
 }
 
-fn ps1Time(self: *Shell, out: *[16]u8) []const u8 {
-    _ = self;
+fn ps1Time(out: *[16]u8) []const u8 {
     const secs: u64 = @intCast(@max(0, compat.timestamp()));
     const day_secs = secs % 86400;
     const h = day_secs / 3600;
@@ -129,8 +133,7 @@ fn ps1Time(self: *Shell, out: *[16]u8) []const u8 {
     return std.fmt.bufPrint(out, "{d:0>2}:{d:0>2}:{d:0>2}", .{ h, m, s }) catch "";
 }
 
-fn ps1Date(self: *Shell, out: *[32]u8) []const u8 {
-    _ = self;
+fn ps1Date(out: *[32]u8) []const u8 {
     const secs: i64 = compat.timestamp();
     const es = std.time.epoch.EpochSeconds{ .secs = @intCast(@max(0, secs)) };
     const ed = es.getEpochDay();
@@ -146,7 +149,7 @@ fn ps1Date(self: *Shell, out: *[32]u8) []const u8 {
 pub fn buildPrompt(self: *Shell, buf: *[256]u8) PromptInfo {
     // Custom PS1 overrides the built-in prompt when set (shell var or env).
     if (self.variables.get("PS1") orelse (posix.getenv("PS1"))) |ps1| {
-        if (ps1.len > 0) return expandPS1(self, ps1, buf);
+        if (ps1.len > 0) return expandPS1(self.allocator, ps1, buf);
     }
 
     // get mode indicator
@@ -189,7 +192,6 @@ pub fn buildPrompt(self: *Shell, buf: *[256]u8) PromptInfo {
 
     // get git branch (fast — reads .git/HEAD directly)
     var branch_buf: [64]u8 = undefined;
-    var branch_visible: u16 = 0;
     const branch_str = blk: {
         const head = std.Io.Dir.cwd().openFile(compat.io(), ".git/HEAD", .{}) catch break :blk "";
         defer head.close(compat.io());
@@ -198,25 +200,19 @@ pub fn buildPrompt(self: *Shell, buf: *[256]u8) PromptInfo {
         const content = std.mem.trim(u8, hbuf[0..n], " \t\r\n");
         if (std.mem.startsWith(u8, content, "ref: refs/heads/")) {
             const name = content[16..];
-            const blen = @min(name.len, 30); // truncate long branches
-            branch_visible = @intCast(blen + 3); // " (branch)"
-            break :blk std.fmt.bufPrint(&branch_buf, " {s}({s}){s}", .{ yellow, name[0..blen], reset }) catch "";
+            const max_bytes = unicode.utf8FloorBoundary(name, @min(name.len, 48));
+            const trunc = unicode.truncatePrefix(name[0..max_bytes], 30);
+            break :blk std.fmt.bufPrint(&branch_buf, " {s}({s}){s}", .{ yellow, name[0..trunc.byte_len], reset }) catch "";
         }
         break :blk "";
     };
 
     // exit code indicator
     var exit_buf: [32]u8 = undefined;
-    var exit_visible: u16 = 0;
-    const exit_str = if (self.last_exit_code != 0) blk: {
-        const s = std.fmt.bufPrint(&exit_buf, " {s}[{d}]{s}", .{ red, self.last_exit_code, reset }) catch "";
-        // visible: " [N]" = 3 + digits
-        var digits: u16 = 1;
-        var v = self.last_exit_code;
-        while (v >= 10) : (v /= 10) digits += 1;
-        exit_visible = digits + 3;
-        break :blk s;
-    } else "";
+    const exit_str = if (self.last_exit_code != 0)
+        std.fmt.bufPrint(&exit_buf, " {s}[{d}]{s}", .{ red, self.last_exit_code, reset }) catch ""
+    else
+        "";
 
     // format: [M] user@host path (branch) [exit] $
     const len = std.fmt.bufPrint(buf, "{s} {s}{s}@{s}{s} {s}{s}{s}{s}{s} $ ", .{
@@ -227,23 +223,29 @@ pub fn buildPrompt(self: *Shell, buf: *[256]u8) PromptInfo {
         exit_str,
     }) catch return .{ .slice = "$ ", .visible_len = 2 };
 
-    // Calculate visible length by walking the formatted string and stripping ANSI escapes.
-    // This is always correct regardless of how many color codes or special chars are in the prompt.
+    // Calculate visible column width by stripping ANSI escapes and summing
+    // Unicode display widths.
     const formatted = buf[0..len.len];
-    var visible: u16 = 0;
-    var in_esc = false;
-    for (formatted) |c| {
-        if (c == 0x1b) {
-            in_esc = true;
-        } else if (in_esc) {
-            if ((c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z')) in_esc = false;
-        } else {
-            visible += 1;
-        }
-    }
+    const visible: u16 = @intCast(unicode.visibleWidthAnsi(formatted));
 
     return .{
         .slice = formatted,
         .visible_len = visible,
     };
+}
+
+test "expandPS1 computes Unicode display width accurately" {
+    var buf: [256]u8 = undefined;
+
+    const p1 = expandPS1(std.testing.allocator, "\\[\\e[32m\\]ไทย❯ \\[\\e[0m\\]", &buf);
+    try std.testing.expectEqual(@as(u16, 5), p1.visible_len);
+
+    const p2 = expandPS1(std.testing.allocator, "กี้> ", &buf);
+    try std.testing.expectEqual(@as(u16, 3), p2.visible_len);
+
+    const p3 = expandPS1(std.testing.allocator, "中> ", &buf);
+    try std.testing.expectEqual(@as(u16, 4), p3.visible_len);
+
+    const p4 = expandPS1(std.testing.allocator, "\x1b[32mไทย> \x1b[0m", &buf);
+    try std.testing.expectEqual(@as(u16, 5), p4.visible_len);
 }

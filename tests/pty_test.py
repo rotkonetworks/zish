@@ -1124,6 +1124,75 @@ def _(sh):
     expect_soon(sh, "TAB:[p_]")
 
 
+@test("UTF-8 double-quoted text renders without mid-sequence ANSI corruption")
+def _(sh):
+    # Use bracketed paste so the line renders once after all UTF-8 bytes arrive.
+    sh.send('\x1b[200~echo "กข"\x1b[201~')
+    sh.read(quiet_for=0.2, timeout=2.0)
+    assert "\ufffd" not in sh.buf, f"mid-sequence ANSI corrupted UTF-8: {sh.buf!r}"
+    assert '"กข"' in sh.buf, f"expected contiguous quoted กข in raw output: {sh.buf!r}"
+
+
+@test("UTF-8 prompt and line do not over-wrap and erase previous output")
+def _(sh):
+    small = Shell(env_extra={"PS1": "ไทย> "}, cols=25, rows=10)
+    try:
+        small.read()
+        small.sendline("echo KEEP_ABOVE")
+        expect_soon(small, "KEEP_ABOVE")
+        small.send("echo กขคงจฉ")
+        small.read(quiet_for=0.2, timeout=2.0)
+        small.send("x")
+        small.read(quiet_for=0.2, timeout=2.0)
+        assert "KEEP_ABOVE" in small.vt.visible_text(), (
+            f"false wrap erased previous output:\n{small.vt.visible_text()}"
+        )
+    finally:
+        small.close()
+
+
+@test("UTF-8 combining marks are zero-width and do not cause false wrap")
+def _(sh):
+    small = Shell(env_extra={"PS1": "READY> "}, cols=25, rows=10)
+    try:
+        small.read()
+        small.sendline("echo KEEP_COMB")
+        expect_soon(small, "KEEP_COMB")
+        small.send("echo กี้กี้กี้")
+        small.read(quiet_for=0.2, timeout=2.0)
+        small.send("x")
+        small.read(quiet_for=0.2, timeout=2.0)
+        assert "KEEP_COMB" in small.vt.visible_text(), (
+            f"combining marks caused false wrap:\n{small.vt.visible_text()}"
+        )
+    finally:
+        small.close()
+
+
+@test("UTF-8 narrow terminal truncates prompt at char boundary, not mid-byte")
+def _(sh):
+    small = Shell(env_extra={"PS1": "กขคงจฉชซฌญ> "}, cols=11, rows=6)
+    try:
+        out = small.read(quiet_for=0.3, timeout=3.0)
+        assert "\ufffd" not in small.buf, f"prompt truncation split UTF-8: {small.buf!r}"
+        assert "กขคงจฉช.. " in out, f"unexpected truncated prompt: {out!r}"
+    finally:
+        small.close()
+
+
+@test("UTF-8 left arrow over wide CJK char emits 2-column cursor move")
+def _(sh):
+    sh.send("echo 中")
+    sh.read(quiet_for=0.15, timeout=2.0)
+    before = len(sh.buf)
+    sh.send("\x1b[D")
+    sh.read(quiet_for=0.15, timeout=2.0)
+    delta = sh.buf[before:]
+    assert "\x1b[2D" in delta and "\x1b[1D" not in delta, (
+        f"expected 2-column cursor left over CJK glyph, got {delta!r}"
+    )
+
+
 # ---------------------------------------------------------------------------
 print("\nmultiline rendering")
 # ---------------------------------------------------------------------------

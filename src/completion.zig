@@ -5,6 +5,7 @@ const Shell = @import("Shell.zig");
 const tty = @import("tty.zig");
 const git = @import("git.zig");
 const editor = @import("editor.zig");
+const unicode = @import("unicode.zig");
 const input_mod = @import("input.zig");
 const keywords = @import("keywords.zig");
 const hist = @import("history.zig");
@@ -2722,7 +2723,7 @@ pub fn displayCompletions(self: *Shell) !void {
     const max_item_width: usize = 30;
     var max_len: usize = 0;
     for (self.completion.matches.items) |match| {
-        const display_len = @min(match.len, max_item_width);
+        const display_len = @min(unicode.displayWidth(match), max_item_width);
         if (display_len > max_len) max_len = display_len;
     }
     const col_width = max_len + 2;
@@ -2753,8 +2754,13 @@ pub fn displayCompletions(self: *Shell) !void {
     var col_pos: usize = 0;
 
     for (self.completion.matches.items[start_item..end_item], start_item..) |match, i| {
-        const display_name = if (max_item_width > 1 and match.len > max_item_width) match[0 .. max_item_width - 1] else match;
-        const truncated = max_item_width > 0 and match.len > max_item_width;
+        const full_w = unicode.displayWidth(match);
+        const truncated = max_item_width > 1 and full_w > max_item_width;
+        const trunc = if (truncated)
+            unicode.truncatePrefix(match, max_item_width - 1)
+        else
+            unicode.WidthPrefix{ .byte_len = match.len, .cols = full_w };
+        const display_name = match[0..trunc.byte_len];
 
         if (i == self.completion.index and self.completion.index < self.completion.matches.items.len) {
             try self.stdout().print("{f}{s}", .{ tty.Style.reverse, display_name });
@@ -2765,8 +2771,8 @@ pub fn displayCompletions(self: *Shell) !void {
             if (truncated) try self.stdout().writeByte('~');
         }
 
-        const actual_len = if (truncated) max_item_width else match.len;
-        const padding = col_width - actual_len;
+        const actual_len = if (truncated) trunc.cols + 1 else full_w;
+        const padding = col_width -| actual_len;
         var j: usize = 0;
         while (j < padding) : (j += 1) try self.stdout().writeByte(' ');
 

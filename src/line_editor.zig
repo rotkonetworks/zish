@@ -25,6 +25,7 @@ const completion_mod = @import("completion.zig");
 const dispatch = @import("dispatch.zig");
 const eval = @import("eval.zig");
 const editor = @import("editor.zig");
+const unicode = @import("unicode.zig");
 
 const Action = input_mod.Action;
 const MoveCursorAction = input_mod.MoveCursorAction;
@@ -780,7 +781,7 @@ fn handleCursorMovement(self: *Shell, move_action: MoveCursorAction) !void {
     // (multiline content OR single-line that exceeds terminal width)
     var prompt_buf: [256]u8 = undefined;
     const prompt_info = prompt_mod.buildPrompt(self, &prompt_buf);
-    const total_width = @as(usize, prompt_info.visible_len) + cmd.len;
+    const total_width = @as(usize, prompt_info.visible_len) + unicode.displayWidth(cmd);
     const wraps = std.mem.indexOfScalar(u8, cmd, '\n') != null or
         (self.terminal_width > 0 and total_width > self.terminal_width);
 
@@ -790,7 +791,7 @@ fn handleCursorMovement(self: *Shell, move_action: MoveCursorAction) !void {
     } else {
         const lo = @min(old_pos, new_pos);
         const hi = @max(old_pos, new_pos);
-        const steps = editor.utf8CodepointCount(cmd[lo..hi]);
+        const steps = unicode.displayWidth(cmd[lo..hi]);
         if (steps > 0) {
             if (new_pos > old_pos) {
                 try self.stdout().print("\x1b[{d}C", .{steps});
