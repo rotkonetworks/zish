@@ -77,6 +77,19 @@ pub const WordResult = struct {
 
 pub const CycleDirection = input_mod.CycleDirection;
 
+/// Longest common byte prefix across `items`, snapped down to a UTF-8
+/// character boundary so completion never inserts a split multibyte sequence.
+fn commonPrefixLen(items: []const []const u8) usize {
+    if (items.len == 0) return 0;
+    var len: usize = items[0].len;
+    for (items[1..]) |match| {
+        var i: usize = 0;
+        while (i < len and i < match.len and items[0][i] == match[i]) : (i += 1) {}
+        len = i;
+    }
+    return editor.utf8FloorBoundary(items[0], len);
+}
+
 /// Alphabetical string comparator for sorting completion matches.
 const StringOrder = struct {
     fn lessThan(_: void, a: []const u8, b: []const u8) bool {
@@ -479,12 +492,7 @@ pub fn handleTabCompletion(self: *Shell) !void {
         try self.renderLine();
     } else {
         // multiple matches - first try common prefix completion
-        var common_prefix_len: usize = matches.items[0].len;
-        for (matches.items[1..]) |match| {
-            var i: usize = 0;
-            while (i < common_prefix_len and i < match.len and matches.items[0][i] == match[i]) : (i += 1) {}
-            common_prefix_len = i;
-        }
+        const common_prefix_len = commonPrefixLen(matches.items);
 
         if (common_prefix_len > pattern.len) {
             const common_prefix = matches.items[0][0..common_prefix_len];
@@ -2494,12 +2502,7 @@ fn showCompletionMatches(self: *Shell, matches: *std.ArrayList([]const u8), word
         std.mem.sort([]const u8, matches.items, {}, StringOrder.lessThan);
     }
 
-    var common_prefix_len: usize = matches.items[0].len;
-    for (matches.items[1..]) |match| {
-        var i: usize = 0;
-        while (i < common_prefix_len and i < match.len and matches.items[0][i] == match[i]) : (i += 1) {}
-        common_prefix_len = i;
-    }
+    const common_prefix_len = commonPrefixLen(matches.items);
 
     if (common_prefix_len > pattern.len) {
         const common_prefix = matches.items[0][0..common_prefix_len];
@@ -2933,7 +2936,7 @@ fn ghostFileSuggestion(self: *Shell, partial: []const u8) bool {
         {
             const suffix = entry.name[file_prefix.len..];
             if (best_len == 0 or entry.name.len < best_len + file_prefix.len) {
-                const n = @min(suffix.len, best.len);
+                const n = editor.utf8FloorBoundary(suffix, @min(suffix.len, best.len));
                 @memcpy(best[0..n], suffix[0..n]);
                 best_len = n;
                 // Append / for directories
@@ -2946,7 +2949,7 @@ fn ghostFileSuggestion(self: *Shell, partial: []const u8) bool {
     }
 
     if (best_len > 0) {
-        const n = @min(best_len, self.ghost.buf.len);
+        const n = editor.utf8FloorBoundary(best[0..best_len], @min(best_len, self.ghost.buf.len));
         @memcpy(self.ghost.buf[0..n], best[0..n]);
         self.ghost.len = n;
         return true;
@@ -3037,7 +3040,7 @@ pub fn updateGhostText(self: *Shell) void {
     for (0..cand_count) |ci| {
         const command = h.getCommand(items[cand_idxs[ci]]);
         const suffix = command[cmd.len..];
-        const n = @min(suffix.len, self.ghost.candidates[ci].len);
+        const n = editor.utf8FloorBoundary(suffix, @min(suffix.len, self.ghost.candidates[ci].len));
         @memcpy(self.ghost.candidates[ci][0..n], suffix[0..n]);
         self.ghost.candidate_lens[ci] = n;
     }
@@ -3086,7 +3089,7 @@ pub fn updateGhostText(self: *Shell) void {
         if (seg_best_idx) |idx| {
             const command = h.getCommand(items[idx]);
             const suffix = command[last_seg.len..];
-            const n = @min(suffix.len, self.ghost.buf.len);
+            const n = editor.utf8FloorBoundary(suffix, @min(suffix.len, self.ghost.buf.len));
             @memcpy(self.ghost.buf[0..n], suffix[0..n]);
             self.ghost.len = n;
         }
@@ -3186,10 +3189,12 @@ pub fn acceptGhostChar(self: *Shell) bool {
     if (self.edit_buf.cursor != self.edit_buf.len) return false;
 
     const ghost = self.ghost.buf[0..self.ghost.len];
-    _ = self.edit_buf.insertSlice(ghost[0..1]);
-    // shift ghost left by one char
-    std.mem.copyForwards(u8, self.ghost.buf[0 .. self.ghost.len - 1], self.ghost.buf[1..self.ghost.len]);
-    self.ghost.len -= 1;
+    const char_len = editor.utf8CharLen(ghost, 0);
+    if (char_len == 0) return false;
+    _ = self.edit_buf.insertSlice(ghost[0..char_len]);
+    // shift ghost left by one UTF-8 character
+    std.mem.copyForwards(u8, self.ghost.buf[0 .. self.ghost.len - char_len], self.ghost.buf[char_len..self.ghost.len]);
+    self.ghost.len -= char_len;
     return true;
 }
 
@@ -3353,4 +3358,11 @@ fn tryFeatCompletion(self: *Shell, cmd: []const u8, word_result: WordResult) !bo
     }
 
     return false;
+}
+
+test "commonPrefixLen snaps to UTF-8 character boundary" {
+    try std.testing.expectEqual(@as(usize, 0), commonPrefixLen(&.{}));
+    try std.testing.expectEqual(@as(usize, 3), commonPrefixLen(&.{ "กข", "กค" }));
+    try std.testing.expectEqual(@as(usize, 0), commonPrefixLen(&.{ "ก", "ข" }));
+    try std.testing.expectEqual(@as(usize, 2), commonPrefixLen(&.{ "abc", "abd" }));
 }

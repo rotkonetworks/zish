@@ -345,7 +345,7 @@ pub const Vim = struct {
             // ~ — toggle case under cursor, advance
             '~' => {
                 for (0..count) |_| {
-                    if (buf.cursor < buf.len and buf.text[buf.cursor] < 0x80) {
+                    if (buf.cursor < buf.len) {
                         const c = buf.text[buf.cursor];
                         if (c >= 'a' and c <= 'z') {
                             buf.text[buf.cursor] = c - 32;
@@ -510,8 +510,17 @@ pub const Vim = struct {
             self.mode = .normal;
             return .mode_changed;
         }
+        if (key >= 0x80) {
+            self.mode = .normal;
+            return .consumed;
+        }
         if (buf.cursor < buf.len) {
-            buf.text[buf.cursor] = key;
+            buf.saveUndo();
+            const old_pos = buf.cursor;
+            const char_end: u16 = @intCast(editor.utf8NextChar(buf.slice(), old_pos));
+            _ = buf.deleteByteRange(old_pos, char_end);
+            _ = buf.insert(key);
+            buf.cursor = old_pos;
         }
         self.mode = .normal;
         return .consumed;
@@ -570,16 +579,14 @@ pub const Vim = struct {
                 buf.saveUndo();
                 const range = self.getVisualRange(buf);
                 self.yankRange(buf, range.start, range.end);
-                buf.cursor = range.start;
-                for (0..(range.end - range.start)) |_| _ = buf.deleteForward();
+                _ = buf.deleteByteRange(range.start, range.end);
                 self.mode = .normal;
                 return .mode_changed;
             },
             'c', 's' => {
                 const range = self.getVisualRange(buf);
                 self.yankRange(buf, range.start, range.end);
-                buf.cursor = range.start;
-                for (0..(range.end - range.start)) |_| _ = buf.deleteForward();
+                _ = buf.deleteByteRange(range.start, range.end);
                 self.mode = .insert;
                 return .mode_changed;
             },
@@ -623,7 +630,7 @@ pub const Vim = struct {
             if (end < buf.len) end += 1; // include newline
         } else {
             // character visual includes char under cursor
-            if (end < buf.len) end += 1;
+            if (end < buf.len) end = @intCast(editor.utf8NextChar(buf.slice(), end));
         }
 
         return .{ .start = start, .end = end };
@@ -642,7 +649,7 @@ pub const Vim = struct {
         if (self.mode != .visual and self.mode != .visual_line) return null;
         const start = @min(self.visual_start, buf.cursor);
         var end = @max(self.visual_start, buf.cursor);
-        if (end < buf.len) end += 1;
+        if (end < buf.len) end = @intCast(editor.utf8NextChar(buf.slice(), end));
         return .{ .start = start, .end = end };
     }
 
@@ -735,7 +742,7 @@ pub const Vim = struct {
             },
             'e' => {
                 for (0..count) |_| self.moveWordEnd(buf);
-                end = buf.cursor + 1; // include char under cursor
+                end = @intCast(editor.utf8NextChar(buf.slice(), buf.cursor)); // include char under cursor
             },
             '0' => {
                 buf.moveLineStart();
@@ -981,12 +988,10 @@ pub const Vim = struct {
 
         switch (op) {
             .delete => {
-                buf.cursor = start;
-                for (0..len) |_| _ = buf.deleteForward();
+                _ = buf.deleteByteRange(start, end);
             },
             .change => {
-                buf.cursor = start;
-                for (0..len) |_| _ = buf.deleteForward();
+                _ = buf.deleteByteRange(start, end);
                 self.mode = .insert;
             },
             .yank => {
@@ -1003,14 +1008,16 @@ pub const Vim = struct {
     /// Index of the nth `target` strictly after `from` on the same line
     /// (f/F/t/T never cross a newline), or null if not found.
     fn findCharForward(buf: *const editor.EditBuffer, from: u16, target: u8, count: u16) ?u16 {
+        const s = buf.slice();
         var pos: u16 = from;
         var remaining = count;
         while (remaining > 0) : (remaining -= 1) {
-            pos += 1;
+            if (pos >= buf.len) return null;
+            pos = @intCast(editor.utf8NextChar(s, pos));
             while (true) {
                 if (pos >= buf.len or buf.text[pos] == '\n') return null;
                 if (buf.text[pos] == target) break;
-                pos += 1;
+                pos = @intCast(editor.utf8NextChar(s, pos));
             }
         }
         return pos;
@@ -1018,16 +1025,17 @@ pub const Vim = struct {
 
     /// Index of the nth `target` strictly before `from` on the same line.
     fn findCharBackward(buf: *const editor.EditBuffer, from: u16, target: u8, count: u16) ?u16 {
+        const s = buf.slice();
         var pos: u16 = from;
         var remaining = count;
         while (remaining > 0) : (remaining -= 1) {
             if (pos == 0) return null;
-            pos -= 1;
+            pos = @intCast(editor.utf8PrevChar(s, pos));
             while (true) {
                 if (buf.text[pos] == '\n') return null;
                 if (buf.text[pos] == target) break;
                 if (pos == 0) return null;
-                pos -= 1;
+                pos = @intCast(editor.utf8PrevChar(s, pos));
             }
         }
         return pos;
@@ -1045,27 +1053,29 @@ pub const Vim = struct {
     /// before searching so repeating t/T doesn't get stuck re-finding the
     /// same adjacent match it already stopped next to.
     fn computeFind(buf: *editor.EditBuffer, kind: FindKind, target: u8, count: u16, is_repeat: bool) ?FindResult {
+        const s = buf.slice();
         const start = buf.cursor;
         return switch (kind) {
             .f => blk: {
                 const idx = findCharForward(buf, start, target, count) orelse break :blk null;
-                break :blk .{ .cursor = idx, .op_start = start, .op_end = idx + 1 };
+                break :blk .{ .cursor = idx, .op_start = start, .op_end = @intCast(editor.utf8NextChar(s, idx)) };
             },
             .F => blk: {
                 const idx = findCharBackward(buf, start, target, count) orelse break :blk null;
                 break :blk .{ .cursor = idx, .op_start = idx, .op_end = start };
             },
             .t => blk: {
-                if (is_repeat and start + 1 >= buf.len) break :blk null;
-                const from = if (is_repeat) start + 1 else start;
+                const from: u16 = if (is_repeat) @intCast(editor.utf8NextChar(s, start)) else start;
+                if (is_repeat and from >= buf.len) break :blk null;
                 const idx = findCharForward(buf, from, target, count) orelse break :blk null;
-                break :blk .{ .cursor = idx - 1, .op_start = start, .op_end = idx };
+                break :blk .{ .cursor = @intCast(editor.utf8PrevChar(s, idx)), .op_start = start, .op_end = idx };
             },
             .T => blk: {
                 if (is_repeat and start == 0) break :blk null;
-                const from = if (is_repeat) start - 1 else start;
+                const from: u16 = if (is_repeat) @intCast(editor.utf8PrevChar(s, start)) else start;
                 const idx = findCharBackward(buf, from, target, count) orelse break :blk null;
-                break :blk .{ .cursor = idx + 1, .op_start = idx + 1, .op_end = start };
+                const after: u16 = @intCast(editor.utf8NextChar(s, idx));
+                break :blk .{ .cursor = after, .op_start = after, .op_end = start };
             },
         };
     }
@@ -1219,12 +1229,16 @@ pub const Vim = struct {
         // skip to end of word or punct
         const c = buf.text[buf.cursor];
         if (isWordChar(c)) {
-            while (buf.cursor < buf.len - 1 and isWordChar(buf.text[buf.cursor + 1])) {
-                _ = buf.moveRight();
+            while (true) {
+                const next = editor.utf8NextChar(buf.slice(), buf.cursor);
+                if (next >= buf.len or !isWordChar(buf.text[next])) break;
+                buf.cursor = @intCast(next);
             }
         } else if (isPunct(c)) {
-            while (buf.cursor < buf.len - 1 and isPunct(buf.text[buf.cursor + 1])) {
-                _ = buf.moveRight();
+            while (true) {
+                const next = editor.utf8NextChar(buf.slice(), buf.cursor);
+                if (next >= buf.len or !isPunct(buf.text[next])) break;
+                buf.cursor = @intCast(next);
             }
         }
     }
@@ -1236,8 +1250,10 @@ pub const Vim = struct {
             _ = buf.moveRight();
         }
         if (buf.len == 0 or buf.cursor >= buf.len) return;
-        while (buf.cursor < buf.len - 1 and !isWhitespace(buf.text[buf.cursor + 1])) {
-            _ = buf.moveRight();
+        while (true) {
+            const next = editor.utf8NextChar(buf.slice(), buf.cursor);
+            if (next >= buf.len or isWhitespace(buf.text[next])) break;
+            buf.cursor = @intCast(next);
         }
     }
 
@@ -1855,4 +1871,82 @@ test "vim caw changes a word and its trailing space" {
     const r = vi.handleKey(&buf, 'w');
     try std.testing.expectEqual(KeyResult.mode_changed, r);
     try std.testing.expectEqualStrings("world", buf.slice());
+}
+
+// ── UTF-8 motions and operators ──
+
+test "vim dw, de, e, diw, ci\" handle multibyte UTF-8 accurately" {
+    var buf = editor.EditBuffer{};
+    var vi = Vim{ .mode = .normal };
+
+    buf.set("กข คง");
+    buf.cursor = 0;
+    _ = vi.handleKey(&buf, 'd');
+    _ = vi.handleKey(&buf, 'w');
+    try std.testing.expectEqualStrings("คง", buf.slice());
+
+    buf.set("กข คง");
+    buf.cursor = 0;
+    _ = vi.handleKey(&buf, 'e');
+    try std.testing.expectEqual(@as(u16, 3), buf.cursor);
+
+    buf.set("กข คง");
+    buf.cursor = 0;
+    _ = vi.handleKey(&buf, 'd');
+    _ = vi.handleKey(&buf, 'e');
+    try std.testing.expectEqualStrings(" คง", buf.slice());
+
+    buf.set("a กข b");
+    buf.cursor = 2;
+    _ = vi.handleKey(&buf, 'd');
+    _ = vi.handleKey(&buf, 'i');
+    _ = vi.handleKey(&buf, 'w');
+    try std.testing.expectEqualStrings("a  b", buf.slice());
+
+    buf.set("echo \"กข\"");
+    buf.cursor = 6;
+    _ = vi.handleKey(&buf, 'c');
+    _ = vi.handleKey(&buf, 'i');
+    _ = vi.handleKey(&buf, '"');
+    try std.testing.expectEqualStrings("echo \"\"", buf.slice());
+    try std.testing.expectEqual(Mode.insert, vi.mode);
+}
+
+test "vim visual vld/vly, r, ~, and t, respect UTF-8 boundaries" {
+    var buf = editor.EditBuffer{};
+    var vi = Vim{ .mode = .normal };
+
+    buf.set("กข คง");
+    buf.cursor = 0;
+    _ = vi.handleKey(&buf, 'v');
+    _ = vi.handleKey(&buf, 'l');
+    _ = vi.handleKey(&buf, 'y');
+    try std.testing.expectEqualStrings("กข", vi.yank_buf[0..vi.yank_len]);
+
+    buf.set("กข คง");
+    buf.cursor = 0;
+    _ = vi.handleKey(&buf, 'v');
+    _ = vi.handleKey(&buf, 'l');
+    _ = vi.handleKey(&buf, 'd');
+    try std.testing.expectEqualStrings(" คง", buf.slice());
+
+    buf.set("กz");
+    buf.cursor = 0;
+    _ = vi.handleKey(&buf, 'r');
+    _ = vi.handleKey(&buf, 'a');
+    try std.testing.expectEqualStrings("az", buf.slice());
+    try std.testing.expectEqual(@as(u16, 0), buf.cursor);
+
+    buf.set("กa");
+    buf.cursor = 0;
+    _ = vi.handleKey(&buf, '~');
+    try std.testing.expectEqual(@as(u16, 3), buf.cursor);
+    _ = vi.handleKey(&buf, '~');
+    try std.testing.expectEqualStrings("กA", buf.slice());
+
+    buf.set("กข,ค");
+    buf.cursor = 0;
+    _ = vi.handleKey(&buf, 't');
+    _ = vi.handleKey(&buf, ',');
+    try std.testing.expectEqual(@as(u16, 3), buf.cursor);
 }

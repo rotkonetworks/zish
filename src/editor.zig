@@ -36,6 +36,69 @@ const Snapshot = struct {
     cursor: u16 = 0,
 };
 
+/// Byte length of the UTF-8 sequence starting at `pos`. Returns 0 at end of
+/// slice and 1 for any invalid lead byte or truncated/malformed sequence so
+/// callers always make forward progress and never swallow following bytes.
+pub fn utf8CharLen(text: []const u8, pos: usize) usize {
+    if (pos >= text.len) return 0;
+    const b0 = text[pos];
+    if (b0 < 0x80) return 1;
+    const expected: usize = std.unicode.utf8ByteSequenceLength(b0) catch return 1;
+    if (pos + expected > text.len) return 1;
+    for (text[pos + 1 .. pos + expected]) |b| {
+        if ((b & 0xC0) != 0x80) return 1;
+    }
+    return expected;
+}
+
+/// Start byte index of the UTF-8 character immediately before `pos`.
+pub fn utf8PrevChar(text: []const u8, pos: usize) usize {
+    if (pos == 0) return 0;
+    const end = @min(pos, text.len);
+    var i = end - 1;
+    var cont: usize = 0;
+    while (i > 0 and cont < 3 and (text[i] & 0xC0) == 0x80) {
+        i -= 1;
+        cont += 1;
+    }
+    if (cont > 0 and utf8CharLen(text, i) == end - i) return i;
+    return end - 1;
+}
+
+/// Start byte index of the UTF-8 character immediately after `pos`.
+pub fn utf8NextChar(text: []const u8, pos: usize) usize {
+    if (pos >= text.len) return text.len;
+    return pos + utf8CharLen(text, pos);
+}
+
+/// Snap `idx` down to the start of the UTF-8 character containing it.
+/// Valid boundaries (0, len, ASCII, valid lead bytes, orphan continuations)
+/// are returned unchanged.
+pub fn utf8FloorBoundary(text: []const u8, idx: usize) usize {
+    const clamped = @min(idx, text.len);
+    if (clamped == 0 or clamped == text.len) return clamped;
+    if ((text[clamped] & 0xC0) != 0x80) return clamped;
+    var i = clamped;
+    var steps: usize = 0;
+    while (i > 0 and steps < 4 and (text[i] & 0xC0) == 0x80) {
+        i -= 1;
+        steps += 1;
+    }
+    if (i < clamped and i + utf8CharLen(text, i) > clamped) return i;
+    return clamped;
+}
+
+/// Number of UTF-8 characters (with malformed bytes counted as 1 each) in `text`.
+pub fn utf8CodepointCount(text: []const u8) usize {
+    var i: usize = 0;
+    var count: usize = 0;
+    while (i < text.len) {
+        i += utf8CharLen(text, i);
+        count += 1;
+    }
+    return count;
+}
+
 /// pure text buffer - no rendering logic
 pub const EditBuffer = struct {
     text: [LINE_BUF_SIZE]u8 = undefined,
@@ -129,39 +192,65 @@ pub const EditBuffer = struct {
         return inserted;
     }
 
-    pub fn delete(self: *Self) bool {
-        if (self.cursor == 0) return false;
-        // Find start of UTF-8 character before cursor
-        var char_start = self.cursor - 1;
-        while (char_start > 0 and (self.text[char_start] & 0xC0) == 0x80) char_start -= 1;
-        const char_len = self.cursor - char_start;
-        if (self.cursor < self.len) {
+    pub fn deleteByteRange(self: *Self, start: u16, end: u16) bool {
+        const s = @min(start, self.len);
+        const e = @min(end, self.len);
+        if (s >= e) return false;
+        const removed = e - s;
+        if (e < self.len) {
             std.mem.copyForwards(
                 u8,
-                self.text[char_start .. self.len - char_len],
-                self.text[self.cursor .. self.len],
+                self.text[s .. self.len - removed],
+                self.text[e..self.len],
             );
         }
-        self.len -= @intCast(char_len);
-        self.cursor = @intCast(char_start);
+        self.len -= removed;
+        self.cursor = s;
         return true;
+    }
+
+    pub fn delete(self: *Self) bool {
+        if (self.cursor == 0) return false;
+        const char_start: u16 = @intCast(utf8PrevChar(self.slice(), self.cursor));
+        return self.deleteByteRange(char_start, self.cursor);
     }
 
     pub fn deleteForward(self: *Self) bool {
         if (self.cursor >= self.len) return false;
-        // Find length of UTF-8 character at cursor
-        const b0 = self.text[self.cursor];
-        const char_len: usize = if (b0 < 0x80) 1 else if ((b0 & 0xE0) == 0xC0) 2 else if ((b0 & 0xF0) == 0xE0) 3 else if ((b0 & 0xF8) == 0xF0) 4 else 1;
-        const del_end = @min(self.cursor + char_len, self.len);
-        const actual_len = del_end - self.cursor;
-        if (del_end < self.len) {
-            std.mem.copyForwards(
-                u8,
-                self.text[self.cursor .. self.len - actual_len],
-                self.text[del_end .. self.len],
-            );
+        const del_end: u16 = @intCast(utf8NextChar(self.slice(), self.cursor));
+        return self.deleteByteRange(self.cursor, del_end);
+    }
+
+    pub fn transposeChars(self: *Self) bool {
+        const s = self.slice();
+        var c1_start: usize = 0;
+        var mid: usize = 0;
+        var c2_end: usize = 0;
+        var next_cursor: usize = 0;
+
+        if (self.cursor > 0 and self.cursor < self.len) {
+            c1_start = utf8PrevChar(s, self.cursor);
+            mid = self.cursor;
+            c2_end = utf8NextChar(s, self.cursor);
+            next_cursor = c2_end;
+        } else if (self.cursor == self.len and self.cursor > 0) {
+            mid = utf8PrevChar(s, self.cursor);
+            if (mid == 0) return false;
+            c1_start = utf8PrevChar(s, mid);
+            c2_end = self.cursor;
+            next_cursor = self.len;
+        } else {
+            return false;
         }
-        self.len -= @intCast(actual_len);
+
+        const len1 = mid - c1_start;
+        const len2 = c2_end - mid;
+        if (len1 == 0 or len2 == 0 or len1 > 4) return false;
+        var tmp: [4]u8 = undefined;
+        @memcpy(tmp[0..len1], self.text[c1_start..mid]);
+        std.mem.copyForwards(u8, self.text[c1_start .. c1_start + len2], self.text[mid..c2_end]);
+        @memcpy(self.text[c1_start + len2 .. c2_end], tmp[0..len1]);
+        self.cursor = @intCast(next_cursor);
         return true;
     }
 
@@ -171,7 +260,10 @@ pub const EditBuffer = struct {
     }
 
     pub fn set(self: *Self, content: []const u8) void {
-        const n: u16 = @intCast(@min(content.len, LINE_BUF_SIZE - 1));
+        const n: u16 = @intCast(if (content.len > LINE_BUF_SIZE - 1)
+            utf8FloorBoundary(content, LINE_BUF_SIZE - 1)
+        else
+            content.len);
         @memcpy(self.text[0..n], content[0..n]);
         self.len = n;
         self.cursor = n;
@@ -183,19 +275,13 @@ pub const EditBuffer = struct {
 
     pub fn moveLeft(self: *Self) bool {
         if (self.cursor == 0) return false;
-        // Skip back over UTF-8 continuation bytes (10xxxxxx)
-        self.cursor -= 1;
-        while (self.cursor > 0 and (self.text[self.cursor] & 0xC0) == 0x80)
-            self.cursor -= 1;
+        self.cursor = @intCast(utf8PrevChar(self.slice(), self.cursor));
         return true;
     }
 
     pub fn moveRight(self: *Self) bool {
         if (self.cursor >= self.len) return false;
-        // Skip forward over full UTF-8 sequence
-        const b0 = self.text[self.cursor];
-        const char_len: u16 = if (b0 < 0x80) 1 else if ((b0 & 0xE0) == 0xC0) 2 else if ((b0 & 0xF0) == 0xE0) 3 else if ((b0 & 0xF8) == 0xF0) 4 else 1;
-        self.cursor = @min(self.cursor + char_len, self.len);
+        self.cursor = @intCast(utf8NextChar(self.slice(), self.cursor));
         return true;
     }
 
@@ -254,7 +340,8 @@ pub const EditBuffer = struct {
         const prev_len = prev_end - prev_start;
         var target: u16 = @intCast(prev_start + @min(col, prev_len));
         // Snap to UTF-8 character boundary (don't land on continuation byte)
-        while (target > prev_start and (self.text[target] & 0xC0) == 0x80) target -= 1;
+        const snapped: u16 = @intCast(utf8FloorBoundary(self.slice(), target));
+        target = if (snapped >= prev_start) snapped else @intCast(prev_start);
         self.cursor = target;
         return true;
     }
@@ -278,7 +365,8 @@ pub const EditBuffer = struct {
         const next_len = next_end - next_start;
         var target: u16 = @intCast(next_start + @min(col, next_len));
         // Snap to UTF-8 character boundary (don't land on continuation byte)
-        while (target > next_start and (self.text[target] & 0xC0) == 0x80) target -= 1;
+        const snapped: u16 = @intCast(utf8FloorBoundary(self.slice(), target));
+        target = if (snapped >= next_start) snapped else @intCast(next_start);
         self.cursor = target;
         return true;
     }
@@ -888,4 +976,70 @@ test "EditBuffer undo preserves cursor" {
     _ = buf.undo();
     try std.testing.expectEqualStrings("abc", buf.slice());
     try std.testing.expectEqual(@as(u16, 1), buf.cursor);
+}
+
+test "utf8 boundary helpers handle valid and malformed sequences" {
+    const sample = "aéก🦀";
+    try std.testing.expectEqual(@as(usize, 1), utf8CharLen(sample, 0));
+    try std.testing.expectEqual(@as(usize, 2), utf8CharLen(sample, 1));
+    try std.testing.expectEqual(@as(usize, 3), utf8CharLen(sample, 3));
+    try std.testing.expectEqual(@as(usize, 4), utf8CharLen(sample, 6));
+    try std.testing.expectEqual(@as(usize, 0), utf8CharLen(sample, sample.len));
+
+    try std.testing.expectEqual(@as(usize, 1), utf8NextChar(sample, 0));
+    try std.testing.expectEqual(@as(usize, 3), utf8NextChar(sample, 1));
+    try std.testing.expectEqual(@as(usize, 6), utf8NextChar(sample, 3));
+    try std.testing.expectEqual(@as(usize, 10), utf8NextChar(sample, 6));
+    try std.testing.expectEqual(@as(usize, 10), utf8NextChar(sample, 10));
+
+    try std.testing.expectEqual(@as(usize, 6), utf8PrevChar(sample, 10));
+    try std.testing.expectEqual(@as(usize, 3), utf8PrevChar(sample, 6));
+    try std.testing.expectEqual(@as(usize, 1), utf8PrevChar(sample, 3));
+    try std.testing.expectEqual(@as(usize, 0), utf8PrevChar(sample, 1));
+    try std.testing.expectEqual(@as(usize, 0), utf8PrevChar(sample, 0));
+
+    try std.testing.expectEqual(@as(usize, 1), utf8FloorBoundary(sample, 2));
+    try std.testing.expectEqual(@as(usize, 3), utf8FloorBoundary(sample, 4));
+    try std.testing.expectEqual(@as(usize, 3), utf8FloorBoundary(sample, 5));
+    try std.testing.expectEqual(@as(usize, 6), utf8FloorBoundary(sample, 9));
+    try std.testing.expectEqual(@as(usize, 4), utf8CodepointCount(sample));
+
+    // Malformed / truncated inputs always advance by 1 byte without swallowing neighbors.
+    const bad = "\x80\xFF\xE0a\xE0\xB8";
+    try std.testing.expectEqual(@as(usize, 1), utf8CharLen(bad, 0)); // stray continuation
+    try std.testing.expectEqual(@as(usize, 1), utf8CharLen(bad, 1)); // invalid lead 0xFF
+    try std.testing.expectEqual(@as(usize, 1), utf8CharLen(bad, 2)); // 0xE0 followed by ASCII 'a'
+    try std.testing.expectEqual(@as(usize, 1), utf8CharLen(bad, 4)); // truncated 3-byte seq
+    try std.testing.expectEqual(@as(usize, 6), utf8CodepointCount(bad));
+    try std.testing.expectEqual(@as(usize, 0), utf8PrevChar("\x80\x80", 1));
+    try std.testing.expectEqual(@as(usize, 1), utf8PrevChar("\x80\x80", 2));
+}
+
+test "EditBuffer deleteByteRange, transposeChars, and UTF-8 set truncation" {
+    var buf = EditBuffer{};
+    buf.set("aกขb");
+    try std.testing.expect(buf.deleteByteRange(1, 7));
+    try std.testing.expectEqualStrings("ab", buf.slice());
+    try std.testing.expectEqual(@as(u16, 1), buf.cursor);
+
+    // Transpose at EOL with mixed widths.
+    buf.set("aก");
+    try std.testing.expect(buf.transposeChars());
+    try std.testing.expectEqualStrings("กa", buf.slice());
+    try std.testing.expectEqual(@as(u16, 4), buf.cursor);
+
+    // Transpose in middle with 3-byte and 4-byte codepoints.
+    buf.set("ก🦀z");
+    buf.cursor = 3; // between ก and 🦀
+    try std.testing.expect(buf.transposeChars());
+    try std.testing.expectEqualStrings("🦀กz", buf.slice());
+    try std.testing.expectEqual(@as(u16, 7), buf.cursor);
+
+    // Truncation in set() never splits a trailing UTF-8 sequence.
+    var big: [LINE_BUF_SIZE + 2]u8 = undefined;
+    @memset(&big, 'x');
+    @memcpy(big[LINE_BUF_SIZE - 2 .. LINE_BUF_SIZE + 1], "ก");
+    buf.set(&big);
+    try std.testing.expectEqual(@as(u16, LINE_BUF_SIZE - 2), buf.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(buf.slice()));
 }

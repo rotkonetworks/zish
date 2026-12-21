@@ -1203,7 +1203,7 @@ fn getSearchModeAction(self: *Shell, char: u8) Action {
             }
             break :blk .none;
         },
-        32...126 => .{ .input_char = char },
+        32...126, 0x80...0xFF => .{ .input_char = char },
         else => .none,
     };
 }
