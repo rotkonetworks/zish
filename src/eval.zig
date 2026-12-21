@@ -771,15 +771,12 @@ fn evaluateEchoBuiltinFast(shell: *Shell, node: *const ast.AstNode) !u8 {
             out_pos += 1;
         }
         if (interpret_escapes) {
-            const w = writeEscapedToBuf(arg, out_buf[out_pos..]);
+            const w = try writeEscapedToBuf(arg, out_buf[out_pos..]);
             out_pos += w.len;
             if (w.stopped) {
                 escape_stopped = true;
                 break;
             }
-            // writeEscapedToBuf caps at the slice it was given; a full buffer
-            // means we may have truncated — fall back rather than emit a short line.
-            if (out_pos >= out_buf.len and !w.stopped) return error.BufferTooSmall;
         } else {
             if (arg.len > out_buf.len - out_pos) return error.BufferTooSmall; // don't truncate
             @memcpy(out_buf[out_pos..][0..arg.len], arg);
@@ -4725,18 +4722,21 @@ pub fn callFunction(shell: *Shell, name: []const u8, args: []const []const u8) !
 // bash suppresses all further output including the trailing newline.
 const EscapedWrite = struct { len: usize, stopped: bool };
 
-fn writeEscapedToBuf(input: []const u8, buf: []u8) EscapedWrite {
+fn writeEscapedToBuf(input: []const u8, buf: []u8) error{BufferTooSmall}!EscapedWrite {
     var out_pos: usize = 0;
     var i: usize = 0;
 
-    while (i < input.len and out_pos < buf.len) {
+    while (i < input.len) {
         if (input[i] == '\\') {
             const esc = builtins.parseEscape(input[i + 1 ..], .echo);
             if (esc.stop) return .{ .len = out_pos, .stopped = true };
-            buf[out_pos] = esc.char;
-            out_pos += 1;
+            const bytes = esc.slice();
+            if (bytes.len > buf.len - out_pos) return error.BufferTooSmall;
+            @memcpy(buf[out_pos..][0..bytes.len], bytes);
+            out_pos += bytes.len;
             i += 1 + esc.len;
         } else {
+            if (out_pos >= buf.len) return error.BufferTooSmall;
             buf[out_pos] = input[i];
             out_pos += 1;
             i += 1;
@@ -5483,4 +5483,21 @@ fn featCmd(shell: *Shell, args: []const []const u8) !u8 {
     try shell.stderr().print("feat: unknown subcommand: {s}\n", .{sub});
     try shell.stderr().writeAll(feat_usage);
     return 2;
+}
+
+test "writeEscapedToBuf handles multi-byte UTF-8 and overflow" {
+    var exact: [3]u8 = undefined;
+    const fit = try writeEscapedToBuf("\\u0e01", &exact);
+    try std.testing.expectEqual(@as(usize, 3), fit.len);
+    try std.testing.expect(!fit.stopped);
+    try std.testing.expectEqualSlices(u8, "ก", exact[0..fit.len]);
+
+    var short: [2]u8 = undefined;
+    try std.testing.expectError(error.BufferTooSmall, writeEscapedToBuf("\\u0e01", &short));
+
+    var full: [3]u8 = undefined;
+    const stopped = try writeEscapedToBuf("abc\\cignored", &full);
+    try std.testing.expectEqual(@as(usize, 3), stopped.len);
+    try std.testing.expect(stopped.stopped);
+    try std.testing.expectEqualSlices(u8, "abc", full[0..stopped.len]);
 }
