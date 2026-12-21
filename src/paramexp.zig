@@ -152,3 +152,108 @@ pub fn patternReplaceAnchored(allocator: std.mem.Allocator, str: []const u8, pat
     }
     return allocator.dupe(u8, str);
 }
+
+/// Length in bytes of the UTF-8 character starting at `s[pos]`.
+/// Valid RFC 3629 sequences return 1..4; invalid, truncated, overlong, or
+/// surrogate lead bytes return 1 (matching bash's per-byte UTF-8 mbrlen).
+pub fn utf8CharLenAt(s: []const u8, pos: usize) usize {
+    if (pos >= s.len) return 0;
+    if (s[pos] < 0x80) return 1;
+    const len = std.unicode.utf8ByteSequenceLength(s[pos]) catch return 1;
+    if (pos + len > s.len) return 1;
+    _ = std.unicode.utf8Decode(s[pos .. pos + len]) catch return 1;
+    return len;
+}
+
+/// Count UTF-8 characters in `s` (invalid bytes count as 1 each).
+pub fn utf8CharCount(s: []const u8) usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) : (count += 1) {
+        i += utf8CharLenAt(s, i);
+    }
+    return count;
+}
+
+/// Byte offset of the `char_index`-th UTF-8 character in `s`, clamped to `s.len`.
+pub fn utf8ByteOffset(s: []const u8, char_index: usize) usize {
+    var i: usize = 0;
+    var c: usize = 0;
+    while (i < s.len and c < char_index) : (c += 1) {
+        i += utf8CharLenAt(s, i);
+    }
+    return i;
+}
+
+/// Slice `s` by UTF-8 character offset and optional length (bash `${var:off:len}`
+/// semantics). Negative offset past start yields ""; `@abs` avoids minInt(i64)
+/// overflow.
+pub fn utf8Slice(s: []const u8, offset: i64, length: ?i64) []const u8 {
+    if (offset >= 0 and (length == null or length.? >= 0)) {
+        const start_chars = std.math.cast(usize, offset) orelse return "";
+        const start_byte = utf8ByteOffset(s, start_chars);
+        if (length) |l| {
+            const take_chars = std.math.cast(usize, l) orelse return s[start_byte..];
+            const end_byte = start_byte + utf8ByteOffset(s[start_byte..], take_chars);
+            return s[start_byte..end_byte];
+        }
+        return s[start_byte..];
+    }
+
+    const total = utf8CharCount(s);
+    const start_chars: usize = if (offset < 0) blk: {
+        const abs_off = @abs(offset);
+        if (abs_off > total) return "";
+        break :blk total - @as(usize, @intCast(abs_off));
+    } else @min(std.math.cast(usize, offset) orelse total, total);
+
+    const end_chars: usize = if (length) |l| blk: {
+        if (l < 0) {
+            const from_end = @abs(l);
+            break :blk if (from_end >= total) start_chars else @max(start_chars, total - @as(usize, @intCast(from_end)));
+        }
+        break :blk @min(start_chars +| (std.math.cast(usize, l) orelse total), total);
+    } else total;
+
+    const start_byte = utf8ByteOffset(s, start_chars);
+    const end_byte = start_byte + utf8ByteOffset(s[start_byte..], end_chars - start_chars);
+    return s[start_byte..end_byte];
+}
+
+test "utf8CharCount handles ASCII, multibyte, combining marks, and invalid bytes" {
+    try std.testing.expectEqual(@as(usize, 0), utf8CharCount(""));
+    try std.testing.expectEqual(@as(usize, 5), utf8CharCount("hello"));
+    try std.testing.expectEqual(@as(usize, 3), utf8CharCount("กขค"));
+    try std.testing.expectEqual(@as(usize, 4), utf8CharCount("aก🦀b"));
+    try std.testing.expectEqual(@as(usize, 3), utf8CharCount("กี้"));
+    try std.testing.expectEqual(@as(usize, 2), utf8CharCount("\xffa"));
+    try std.testing.expectEqual(@as(usize, 3), utf8CharCount("\xe0\xb8a"));
+    try std.testing.expectEqual(@as(usize, 2), utf8CharCount("\xc0\x80"));
+    try std.testing.expectEqual(@as(usize, 3), utf8CharCount("\xed\xa0\x80"));
+}
+
+test "utf8Slice handles positive, negative, bounds, minInt, and invalid UTF-8" {
+    const s = "aกข🦀z";
+    try std.testing.expectEqualStrings("aก", utf8Slice(s, 0, 2));
+    try std.testing.expectEqualStrings("กข", utf8Slice(s, 1, 2));
+    try std.testing.expectEqualStrings("ข🦀", utf8Slice(s, 2, 2));
+    try std.testing.expectEqualStrings("🦀z", utf8Slice(s, 3, 2));
+    try std.testing.expectEqualStrings("z", utf8Slice(s, 4, 5));
+    try std.testing.expectEqualStrings("", utf8Slice(s, 10, 2));
+    try std.testing.expectEqualStrings("ข🦀z", utf8Slice(s, 2, null));
+    try std.testing.expectEqualStrings("🦀z", utf8Slice(s, -2, null));
+    try std.testing.expectEqualStrings("ข🦀", utf8Slice(s, -3, 2));
+    try std.testing.expectEqualStrings("กข🦀", utf8Slice(s, 1, -1));
+    try std.testing.expectEqualStrings("กข🦀", utf8Slice(s, -4, -1));
+    try std.testing.expectEqualStrings("aกข", utf8Slice(s, -5, 3));
+    try std.testing.expectEqualStrings("", utf8Slice(s, -99, null));
+    try std.testing.expectEqualStrings("", utf8Slice(s, -99, 2));
+    try std.testing.expectEqualStrings("", utf8Slice(s, 2, -3));
+    try std.testing.expectEqualStrings("", utf8Slice(s, 0, 0));
+    try std.testing.expectEqualStrings("", utf8Slice(s, std.math.minInt(i64), null));
+    try std.testing.expectEqualStrings("", utf8Slice(s, 0, std.math.minInt(i64)));
+
+    const bad = "\xffกข";
+    try std.testing.expectEqualSlices(u8, "ก", utf8Slice(bad, 1, 1));
+    try std.testing.expectEqualSlices(u8, "\xffก", utf8Slice(bad, 0, 2));
+}

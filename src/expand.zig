@@ -474,15 +474,15 @@ pub fn allocOpt(sh: *Shell, input: []const u8, expand_tilde: bool) ![]const u8 {
                         // ${#arr[n]} - length of element
                         if (try subscriptIndex(sh, sub.name, sub.index)) |idx| {
                             if (sh.getArrayElement(sub.name, idx)) |elem| {
-                                var_len = elem.len;
+                                var_len = paramexp.utf8CharCount(elem);
                             }
                         }
                     } else {
                         // regular variable length
                         if (sh.variables.get(var_name)) |value| {
-                            var_len = value.len;
+                            var_len = paramexp.utf8CharCount(value);
                         } else if (compat.getEnvVarOwned(sh.allocator, var_name)) |val| {
-                            var_len = val.len;
+                            var_len = paramexp.utf8CharCount(val);
                             sh.allocator.free(val);
                         } else |_| {}
                     }
@@ -695,26 +695,7 @@ pub fn allocOpt(sh: *Shell, input: []const u8, expand_tilde: bool) ![]const u8 {
                     if (i < input.len and input[i] == '}') i += 1;
 
                     if (var_value) |v| {
-                        // Handle negative offset (from end).
-                        var start: usize = 0;
-                        if (offset < 0) {
-                            const abs_offset: usize = @intCast(-offset);
-                            start = if (abs_offset > v.len) 0 else v.len - abs_offset;
-                        } else {
-                            start = @min(@as(usize, @intCast(offset)), v.len);
-                        }
-
-                        var end = v.len;
-                        if (length) |l| {
-                            if (l < 0) {
-                                // Negative length: offset from end of string.
-                                const from_end: usize = @intCast(-l);
-                                end = if (from_end > v.len) start else @max(start, v.len - from_end);
-                            } else {
-                                end = @min(start + @as(usize, @intCast(l)), v.len);
-                            }
-                        }
-                        try result.appendSlice(sh.allocator, v[start..end]);
+                        try result.appendSlice(sh.allocator, paramexp.utf8Slice(v, offset, length));
                     }
                 } else if (i < input.len and (input[i] == '^' or input[i] == ',')) {
                     // ${VAR^} ${VAR^^} ${VAR,} ${VAR,,} - case modification (bash).

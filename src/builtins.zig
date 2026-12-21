@@ -469,7 +469,10 @@ fn printfTo(writer: *std.Io.Writer, args: []const []const u8) !u8 {
                     if (spec.precision_star) {
                         const p = if (arg_idx < args.len) args[arg_idx] else "0";
                         if (arg_idx < args.len) arg_idx += 1;
-                        spec.precision = std.fmt.parseInt(usize, std.mem.trim(u8, p, " \t"), 10) catch 0;
+                        spec.precision = if (printfCharConst(p)) |cp|
+                            @intCast(cp)
+                        else
+                            std.fmt.parseInt(usize, std.mem.trim(u8, p, " \t"), 10) catch 0;
                     }
                     const arg = if (arg_idx < args.len) args[arg_idx] else "";
                     if (arg_idx < args.len) arg_idx += 1;
@@ -568,10 +571,40 @@ fn printfParseSpec(fmt: []const u8) PrintfSpec {
     };
 }
 
+/// Decode a printf numeric character constant (`'c` or `"c`). Returns the
+/// Unicode scalar value for a valid UTF-8 character, 0 for a bare quote, or
+/// the first raw byte for an invalid/truncated/overlong/surrogate sequence
+/// (matching bash). Must be called on the untrimmed argument: leading space
+/// disables character-constant syntax in bash.
+fn printfCharConst(arg: []const u8) ?u21 {
+    if (arg.len == 0 or (arg[0] != '\'' and arg[0] != '"')) return null;
+    const rest = arg[1..];
+    if (rest.len == 0) return 0;
+    const b0 = rest[0];
+    if (b0 < 0x80) return b0;
+    const len = std.unicode.utf8ByteSequenceLength(b0) catch return b0;
+    if (len > rest.len) return b0;
+    return std.unicode.utf8Decode(rest[0..len]) catch return b0;
+}
+
+fn printfParseInt(comptime T: type, arg: []const u8) T {
+    if (printfCharConst(arg)) |cp| return @intCast(cp);
+    return std.fmt.parseInt(T, arg, 0) catch 0;
+}
+
+fn printfParseFloat(arg: []const u8) f64 {
+    if (printfCharConst(arg)) |cp| return @floatFromInt(cp);
+    return std.fmt.parseFloat(f64, arg) catch 0.0;
+}
+
 /// Resolve a `*` width from an argument. C (and bash) read a negative value as
 /// "left-justify by this much" — the same instruction as the `-` flag — so the
 /// sign is folded into `left_align` rather than becoming a bogus huge width.
 fn applyStarWidth(spec: *PrintfSpec, text: []const u8) void {
+    if (printfCharConst(text)) |cp| {
+        spec.width = @intCast(cp);
+        return;
+    }
     const t = std.mem.trim(u8, text, " \t\n\r");
     const negative = t.len > 0 and t[0] == '-';
     const digits = if (negative) t[1..] else t;
@@ -618,33 +651,33 @@ fn printfFormatArg(writer: anytype, spec: PrintfSpec, arg: []const u8) !bool {
             if (arg.len > 0) output = arg[0..1];
         },
         'd', 'i' => {
-            const val = std.fmt.parseInt(i64, arg, 0) catch 0;
+            const val = printfParseInt(i64, arg);
             output = std.fmt.bufPrint(&buf, "{d}", .{val}) catch "";
         },
         'u' => {
-            const val = std.fmt.parseInt(u64, arg, 0) catch 0;
+            const val = printfParseInt(u64, arg);
             output = std.fmt.bufPrint(&buf, "{d}", .{val}) catch "";
         },
         'x' => {
-            const val = std.fmt.parseInt(u64, arg, 0) catch 0;
+            const val = printfParseInt(u64, arg);
             output = std.fmt.bufPrint(&buf, "{x}", .{val}) catch "";
         },
         'X' => {
-            const val = std.fmt.parseInt(u64, arg, 0) catch 0;
+            const val = printfParseInt(u64, arg);
             output = std.fmt.bufPrint(&buf, "{X}", .{val}) catch "";
         },
         'o' => {
-            const val = std.fmt.parseInt(u64, arg, 0) catch 0;
+            const val = printfParseInt(u64, arg);
             output = std.fmt.bufPrint(&buf, "{o}", .{val}) catch "";
         },
         'f', 'F' => {
             // Honor the requested precision (was hardcoded to 6): %.2f -> 3.14.
-            const val = std.fmt.parseFloat(f64, arg) catch 0.0;
+            const val = printfParseFloat(arg);
             const prec = spec.precision orelse 6;
             output = std.fmt.bufPrint(&buf, "{d:.[1]}", .{ val, prec }) catch "";
         },
         'e', 'E', 'g', 'G' => {
-            const val = std.fmt.parseFloat(f64, arg) catch 0.0;
+            const val = printfParseFloat(arg);
             const prec = spec.precision orelse 6;
             var tmp: [64]u8 = undefined;
             const raw = std.fmt.bufPrint(&tmp, "{e:.[1]}", .{ val, prec }) catch "";
@@ -882,6 +915,50 @@ const LineReader = struct {
     }
 };
 
+const ReadByteError = error{ Timeout, ReadFailed };
+
+fn readOneByte(fd: compat.posix.fd_t, timeout_secs: ?u32, timeout_ms: i32, out: *[1]u8) ReadByteError!usize {
+    // poll() is only needed to honour -t; without a timeout it is pure syscall
+    // overhead, so gate it.
+    if (timeout_secs != null) {
+        var fds = [_]compat.posix.pollfd{.{
+            .fd = fd,
+            .events = compat.posix.POLL.IN,
+            .revents = 0,
+        }};
+        const poll_result = compat.posix.poll(&fds, timeout_ms) catch return error.ReadFailed;
+        if (poll_result == 0) return error.Timeout;
+    }
+    return compat.posix.read(fd, out) catch return error.ReadFailed;
+}
+
+const Utf8CharRead = struct {
+    len: usize,
+    hit_delim: bool,
+};
+
+/// Read one UTF-8 character (or invalid byte sequence) for `read -n`, stopping
+/// before '\n' so a truncated UTF-8 lead byte never swallows the next line.
+fn readUtf8Char(fd: compat.posix.fd_t, timeout_secs: ?u32, timeout_ms: i32, out: *[4]u8) ReadByteError!?Utf8CharRead {
+    var b: [1]u8 = undefined;
+    const n = try readOneByte(fd, timeout_secs, timeout_ms, &b);
+    if (n == 0) return null;
+    if (b[0] == '\n') return .{ .len = 0, .hit_delim = true };
+    out[0] = b[0];
+    if (b[0] < 0x80) return .{ .len = 1, .hit_delim = false };
+    const expected = std.unicode.utf8ByteSequenceLength(b[0]) catch return .{ .len = 1, .hit_delim = false };
+    var len: usize = 1;
+    while (len < expected) {
+        const n2 = try readOneByte(fd, timeout_secs, timeout_ms, &b);
+        if (n2 == 0) return .{ .len = len, .hit_delim = false };
+        if (b[0] == '\n') return .{ .len = len, .hit_delim = true };
+        out[len] = b[0];
+        len += 1;
+        if ((b[0] & 0xC0) != 0x80) return .{ .len = len, .hit_delim = false };
+    }
+    return .{ .len = len, .hit_delim = false };
+}
+
 fn read(shell: *Shell, args: []const []const u8) !u8 {
     // parse options
     var prompt: ?[]const u8 = null;
@@ -984,20 +1061,17 @@ fn read(shell: *Shell, args: []const []const u8) !u8 {
         }
     }
 
-    var buf: [4096]u8 = undefined;
-    var pos: usize = 0;
-    // clamp so buf[pos] writes can never run past the buffer
-    const max_chars = @min(nchars orelse (buf.len - 1), buf.len - 1);
-
-    // set up timeout using poll
-    const timeout_ms: i32 = if (timeout_secs) |t| @intCast(t * 1000) else -1;
+    // set up timeout using poll (clamped so large values cannot overflow i32)
+    const timeout_ms: i32 = if (timeout_secs) |t|
+        std.math.cast(i32, @as(u64, t) * 1000) orelse std.math.maxInt(i32)
+    else
+        -1;
 
     // track EOF so we can report failure (like bash: read returns non-zero at
     // end of input). without this, `while read x` never terminates on a pipe.
     var hit_eof = false;
 
-    // The bytes read this call; either LineReader's growable buffer (fast path)
-    // or buf[0..pos] (byte path).
+    // Growable buffer holding the bytes read this call across all modes.
     var value: []const u8 = &.{};
     var line_buf: std.ArrayList(u8) = .empty;
     defer line_buf.deinit(shell.allocator);
@@ -1019,59 +1093,56 @@ fn read(shell: *Shell, args: []const []const u8) !u8 {
         used_fast = true;
     }
 
-    // Byte-at-a-time path: modes the fast path excludes (-n / -t / non-raw).
-    // poll() is only needed to honour -t; without a timeout it is pure syscall
-    // overhead, so gate it.
-    while (!used_fast and pos < max_chars) {
-        if (timeout_secs != null) {
-            var fds = [_]compat.posix.pollfd{.{
-                .fd = stdin_fd,
-                .events = compat.posix.POLL.IN,
-                .revents = 0,
-            }};
-            const poll_result = compat.posix.poll(&fds, timeout_ms) catch return 1;
-            if (poll_result == 0) {
-                // timeout
-                return 1;
+    if (!used_fast) {
+        if (nchars) |limit| {
+            var chars_read: usize = 0;
+            while (chars_read < limit) {
+                var ch: [4]u8 = undefined;
+                const r = (readUtf8Char(stdin_fd, timeout_secs, timeout_ms, &ch) catch return 1) orelse {
+                    hit_eof = true;
+                    break;
+                };
+                if (r.len == 0 and r.hit_delim) break;
+                if (!raw and r.len == 1 and ch[0] == '\\') {
+                    const r2 = (readUtf8Char(stdin_fd, timeout_secs, timeout_ms, &ch) catch return 1) orelse {
+                        hit_eof = true;
+                        break;
+                    };
+                    // backslash-newline continues the line without counting a char
+                    if (r2.len == 0 and r2.hit_delim) continue;
+                    try line_buf.appendSlice(shell.allocator, ch[0..r2.len]);
+                    chars_read += 1;
+                    if (r2.hit_delim) break;
+                    continue;
+                }
+                try line_buf.appendSlice(shell.allocator, ch[0..r.len]);
+                chars_read += 1;
+                if (r.hit_delim) break;
+            }
+        } else {
+            // Non-`-n` byte-at-a-time path keeps '\n' and '\\' handling exact
+            // without letting invalid UTF-8 lead bytes consume a backslash.
+            while (true) {
+                var c: [1]u8 = undefined;
+                const n = readOneByte(stdin_fd, timeout_secs, timeout_ms, &c) catch return 1;
+                if (n == 0) {
+                    hit_eof = true;
+                    break;
+                }
+                if (c[0] == '\n') break;
+                if (!raw and c[0] == '\\') {
+                    const n2 = readOneByte(stdin_fd, timeout_secs, timeout_ms, &c) catch return 1;
+                    if (n2 == 0) {
+                        hit_eof = true;
+                        break;
+                    }
+                    if (c[0] == '\n') continue;
+                }
+                try line_buf.append(shell.allocator, c[0]);
             }
         }
-
-        var c: [1]u8 = undefined;
-        const n = compat.posix.read(stdin_fd, &c) catch return 1;
-        if (n == 0) {
-            hit_eof = true;
-            break; // EOF
-        }
-
-        // handle newline (end of input unless -n specified)
-        if (c[0] == '\n') {
-            if (nchars == null) break;
-            buf[pos] = c[0];
-            pos += 1;
-            continue;
-        }
-
-        // handle backslash escapes (unless -r)
-        if (!raw and c[0] == '\\' and pos < max_chars) {
-            // read next char
-            const n2 = compat.posix.read(stdin_fd, &c) catch break;
-            if (n2 == 0) {
-                hit_eof = true;
-                break;
-            }
-            // in non-raw mode, backslash-newline continues line
-            if (c[0] == '\n') continue;
-            // otherwise keep the escaped char
-        }
-
-        buf[pos] = c[0];
-        pos += 1;
-
-        // if -n specified and we hit the count, stop
-        if (nchars != null and pos >= max_chars) break;
+        value = line_buf.items;
     }
-
-    if (!used_fast) value = buf[0..pos];
 
     // assign to variable(s)
     if (varnames_start >= args.len) {
@@ -2946,4 +3017,30 @@ fn setOptind(shell: *Shell, optind: usize) !void {
     var buf: [16]u8 = undefined;
     const str = std.fmt.bufPrint(&buf, "{d}", .{optind}) catch "1";
     try setVar(shell, "OPTIND", str);
+}
+
+test "printfCharConst, printfParseInt, and printfParseFloat" {
+    try std.testing.expectEqual(@as(?u21, 'A'), printfCharConst("'A"));
+    try std.testing.expectEqual(@as(?u21, 'A'), printfCharConst("\"A"));
+    try std.testing.expectEqual(@as(?u21, 0x0e01), printfCharConst("'ก"));
+    try std.testing.expectEqual(@as(?u21, 0x4e2d), printfCharConst("'中"));
+    try std.testing.expectEqual(@as(?u21, 0x1f980), printfCharConst("\"🦀"));
+    try std.testing.expectEqual(@as(?u21, 0), printfCharConst("'"));
+    try std.testing.expectEqual(@as(?u21, 0), printfCharConst("\""));
+    try std.testing.expectEqual(@as(?u21, 0x0e01), printfCharConst("'กข"));
+    try std.testing.expectEqual(@as(?u21, null), printfCharConst(" 'A"));
+    try std.testing.expectEqual(@as(?u21, null), printfCharConst("42"));
+    try std.testing.expectEqual(@as(?u21, null), printfCharConst(""));
+    try std.testing.expectEqual(@as(?u21, 0xff), printfCharConst("'\xff"));
+    try std.testing.expectEqual(@as(?u21, 0xe0), printfCharConst("'\xe0\xb8"));
+    try std.testing.expectEqual(@as(?u21, 0xed), printfCharConst("'\xed\xa0\x80"));
+    try std.testing.expectEqual(@as(?u21, 0xc0), printfCharConst("'\xc0\x80"));
+
+    try std.testing.expectEqual(@as(i64, 3585), printfParseInt(i64, "'ก"));
+    try std.testing.expectEqual(@as(u64, 129408), printfParseInt(u64, "\"🦀"));
+    try std.testing.expectEqual(@as(i64, 0), printfParseInt(i64, " 'A"));
+    try std.testing.expectEqual(@as(i64, 42), printfParseInt(i64, "42"));
+    try std.testing.expectEqual(@as(f64, 3585.0), printfParseFloat("'ก"));
+    try std.testing.expectEqual(@as(f64, 0.0), printfParseFloat(" 'A"));
+    try std.testing.expectEqual(@as(f64, 3.5), printfParseFloat("3.5"));
 }
