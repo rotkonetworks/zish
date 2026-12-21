@@ -2576,8 +2576,8 @@ fn appendArrayFields(
     defer shell.allocator.free(expanded);
 
     if (has_unquoted_exp) {
-        // Unquoted expansion result undergoes IFS word splitting.
-        var it = std.mem.tokenizeAny(u8, expanded, ifsDelimiters(shell));
+        // Unquoted expansion result undergoes POSIX/UTF-8 IFS word splitting.
+        var it = glob.IfsSplitter.init(expanded, ifsDelimiters(shell));
         while (it.next()) |word| {
             try out.append(shell.allocator, try shell.allocator.dupe(u8, word));
         }
@@ -2978,7 +2978,7 @@ fn expandUnquotedWordInto(shell: *Shell, raw: []const u8, out: *std.ArrayList([]
         // Step 3: IFS field splitting, then glob on each field. An expansion
         // that comes back empty yields no fields at all (POSIX).
         if (needs_word_split) {
-            var split_iter = std.mem.tokenizeAny(u8, var_expanded, ifsDelimiters(shell));
+            var split_iter = glob.IfsSplitter.init(var_expanded, ifsDelimiters(shell));
             while (split_iter.next()) |word| {
                 try appendGlobbedField(shell, word, out);
             }
@@ -3068,18 +3068,51 @@ const FieldBuilder = struct {
         }
     }
 
-    /// An unquoted expansion result: IFS characters end the current field.
+    /// An unquoted expansion result: POSIX/UTF-8 IFS characters end the current field.
     fn split(self: *FieldBuilder, value: []const u8) !void {
         const delims = ifsDelimiters(self.shell);
+        if (delims.len == 0) {
+            if (value.len > 0) try self.lit(value, false);
+            return;
+        }
         var i: usize = 0;
         while (i < value.len) {
-            if (std.mem.indexOfScalar(u8, delims, value[i]) != null) {
-                try self.finish();
-                i += 1;
+            const ch = glob.decodeUtf8At(value, i);
+            if (glob.isIfsChar(delims, ch)) {
+                const had = self.has;
+                // Skip IFS whitespace run.
+                while (i < value.len) {
+                    const wc = glob.decodeUtf8At(value, i);
+                    if (!glob.isIfsWhitespace(delims, wc)) break;
+                    i += wc.len;
+                }
+                // Consume at most one non-whitespace IFS char, then trailing IFS ws.
+                var consumed_nonws = false;
+                if (i < value.len) {
+                    const dc = glob.decodeUtf8At(value, i);
+                    if (glob.isIfsChar(delims, dc) and !glob.isIfsWhitespace(delims, dc)) {
+                        consumed_nonws = true;
+                        i += dc.len;
+                        while (i < value.len) {
+                            const wc = glob.decodeUtf8At(value, i);
+                            if (!glob.isIfsWhitespace(delims, wc)) break;
+                            i += wc.len;
+                        }
+                    }
+                }
+                if (had) {
+                    try self.finish();
+                } else if (consumed_nonws) {
+                    try self.breakField();
+                }
                 continue;
             }
             const start = i;
-            while (i < value.len and std.mem.indexOfScalar(u8, delims, value[i]) == null) i += 1;
+            while (i < value.len) {
+                const c2 = glob.decodeUtf8At(value, i);
+                if (glob.isIfsChar(delims, c2)) break;
+                i += c2.len;
+            }
             try self.lit(value[start..i], false);
         }
     }
@@ -4032,7 +4065,7 @@ fn matchRegex(pattern: []const u8, text: []const u8) bool {
     while (true) {
         if (reMatchHere(pattern, text[i..])) return true;
         if (i >= text.len) return false;
-        i += 1;
+        i += glob.decodeUtf8At(text, i).len;
     }
 }
 
@@ -4041,7 +4074,7 @@ fn reMatchHere(pattern: []const u8, text: []const u8) bool {
     if (pattern.len == 0) return true;
     if (pattern.len == 1 and pattern[0] == '$') return text.len == 0;
 
-    // determine the length of the first atom (a single char, `.`, or `[...]`)
+    // Determine the length of the first atom (a single UTF-8 char, `.`, or `[...]`).
     const atom_len = reAtomLen(pattern);
     const has_quant = atom_len < pattern.len and (pattern[atom_len] == '*' or pattern[atom_len] == '+' or pattern[atom_len] == '?');
 
@@ -4051,8 +4084,11 @@ fn reMatchHere(pattern: []const u8, text: []const u8) bool {
         return reMatchQuant(pattern[0..atom_len], quant, rest, text);
     }
 
-    if (text.len > 0 and reAtomMatches(pattern[0..atom_len], text[0])) {
-        return reMatchHere(pattern[atom_len..], text[1..]);
+    if (text.len > 0) {
+        const ch = glob.decodeUtf8At(text, 0);
+        if (reAtomMatches(pattern[0..atom_len], ch)) {
+            return reMatchHere(pattern[atom_len..], text[ch.len..]);
+        }
     }
     return false;
 }
@@ -4060,22 +4096,30 @@ fn reMatchHere(pattern: []const u8, text: []const u8) bool {
 fn reMatchQuant(atom: []const u8, quant: u8, rest: []const u8, text: []const u8) bool {
     switch (quant) {
         '?' => {
-            if (text.len > 0 and reAtomMatches(atom, text[0])) {
-                if (reMatchHere(rest, text[1..])) return true;
+            if (text.len > 0) {
+                const ch = glob.decodeUtf8At(text, 0);
+                if (reAtomMatches(atom, ch) and reMatchHere(rest, text[ch.len..])) return true;
             }
             return reMatchHere(rest, text);
         },
         '*', '+' => {
+            var byte_end: usize = 0;
             var count: usize = 0;
-            while (count < text.len and reAtomMatches(atom, text[count])) : (count += 1) {}
-            // for `+` require at least one match
-            var n = count;
-            const min: usize = if (quant == '+') 1 else 0;
-            while (n + 1 > min) : (n -= 1) {
-                if (reMatchHere(rest, text[n..])) return true;
-                if (n == 0) break;
+            while (byte_end < text.len) {
+                const ch = glob.decodeUtf8At(text, byte_end);
+                if (!reAtomMatches(atom, ch)) break;
+                byte_end += ch.len;
+                count += 1;
             }
-            if (min == 0) return reMatchHere(rest, text);
+            const min: usize = if (quant == '+') 1 else 0;
+            var n = count;
+            var cur_end = byte_end;
+            while (n >= min) {
+                if (reMatchHere(rest, text[cur_end..])) return true;
+                if (n == 0) break;
+                n -= 1;
+                cur_end = glob.prevUtf8Boundary(text, cur_end);
+            }
             return false;
         },
         else => return false,
@@ -4085,48 +4129,42 @@ fn reMatchQuant(atom: []const u8, quant: u8, rest: []const u8, text: []const u8)
 // Length in bytes of the first regex atom in pattern.
 fn reAtomLen(pattern: []const u8) usize {
     if (pattern.len == 0) return 0;
-    if (pattern[0] == '\\' and pattern.len >= 2) return 2;
+    if (pattern[0] == '\\' and pattern.len >= 2) return 1 + glob.decodeUtf8At(pattern, 1).len;
     if (pattern[0] == '[') {
         var j: usize = 1;
         if (j < pattern.len and pattern[j] == '^') j += 1;
         if (j < pattern.len and pattern[j] == ']') j += 1; // ] as first member
-        while (j < pattern.len and pattern[j] != ']') j += 1;
+        while (j < pattern.len and pattern[j] != ']') {
+            j += glob.decodeUtf8At(pattern, j).len;
+        }
         if (j < pattern.len) j += 1; // include closing ]
         return j;
     }
-    return 1;
+    return glob.decodeUtf8At(pattern, 0).len;
 }
 
-fn reAtomMatches(atom: []const u8, ch: u8) bool {
+fn reAtomMatches(atom: []const u8, ch: glob.Utf8Char) bool {
     if (atom.len == 0) return false;
-    if (atom[0] == '\\' and atom.len >= 2) return atom[1] == ch;
+    if (atom[0] == '\\' and atom.len >= 2) {
+        const esc = glob.decodeUtf8At(atom, 1);
+        return esc.valid == ch.valid and esc.cp == ch.cp;
+    }
     if (atom[0] == '.') return true;
     if (atom[0] == '[') return reClassMatches(atom, ch);
-    return atom[0] == ch;
+    const lit = glob.decodeUtf8At(atom, 0);
+    return lit.valid == ch.valid and lit.cp == ch.cp;
 }
 
-fn reClassMatches(class: []const u8, ch: u8) bool {
+fn reClassMatches(class: []const u8, ch: glob.Utf8Char) bool {
     // class is like "[...]" or "[^...]"
-    if (class.len < 2) return false;
-    var i: usize = 1;
+    if (class.len < 2 or class[class.len - 1] != ']') return false;
+    var start: usize = 1;
     var negate = false;
-    if (i < class.len and class[i] == '^') {
+    if (start < class.len - 1 and class[start] == '^') {
         negate = true;
-        i += 1;
+        start += 1;
     }
-    const end = class.len - 1; // index of closing ]
-    var matched = false;
-    while (i < end) {
-        // range a-b
-        if (i + 2 < end and class[i + 1] == '-') {
-            if (ch >= class[i] and ch <= class[i + 2]) matched = true;
-            i += 3;
-        } else {
-            if (class[i] == ch) matched = true;
-            i += 1;
-        }
-    }
-    return matched != negate;
+    return glob.matchBracketBody(class[start .. class.len - 1], negate, ch);
 }
 
 fn setShellVar(shell: *Shell, name: []const u8, value: []const u8) !void {
@@ -5483,4 +5521,21 @@ fn featCmd(shell: *Shell, args: []const []const u8) !u8 {
     try shell.stderr().print("feat: unknown subcommand: {s}\n", .{sub});
     try shell.stderr().writeAll(feat_usage);
     return 2;
+}
+
+test "matchRegex handles UTF-8 dots, classes, quantifiers, and literals" {
+    try std.testing.expect(matchRegex("^.$", "ก"));
+    try std.testing.expect(matchRegex("^.$", "🦀"));
+    try std.testing.expect(matchRegex("^..$", "กข"));
+    try std.testing.expect(!matchRegex("^.$", "กข"));
+    try std.testing.expect(matchRegex("^ก.+ค$", "กขค"));
+    try std.testing.expect(matchRegex("^[ก-ฮ]+$", "กข"));
+    try std.testing.expect(!matchRegex("[ก-ฮ]", "abc"));
+    try std.testing.expect(matchRegex("^[^ก-ฮ]+$", "abc"));
+    try std.testing.expect(matchRegex("^กข+ค$", "กขขขค"));
+    try std.testing.expect(matchRegex("^กข*ค$", "กค"));
+    try std.testing.expect(matchRegex("^กข?ค$", "กค"));
+    try std.testing.expect(matchRegex("^กข?ค$", "กขค"));
+    try std.testing.expect(!matchRegex("à", "\xe0"));
+    try std.testing.expect(!matchRegex("[à]", "\xe0"));
 }

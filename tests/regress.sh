@@ -1365,6 +1365,20 @@ same_as_bash "mixed \$'\\x01' in var, echo, [[ ]] (#34)" 'v=x$'\''\x01\x02\x03\x
 same_as_bash "mixed \$'\\x01' through alias rewrite (#34)" 'shopt -s expand_aliases; alias e=printf
 e "%s" x$'\''\x01\x02\x03\x04\x05'\''y | od -An -tx1'
 
+# --- UTF-8 glob, paramexp, regex, and multibyte IFS ---
+same_as_bash "utf8 match/ifs: glob ? and [...]" \
+    '[[ "ก" == ? ]] && echo q1; [[ "กข" == ? ]] || echo q2n; [[ "กข" == ?? ]] && echo q2; [[ "🦀" == ? ]] && echo q4; [[ "ก" == [กขค] ]] && echo c1; [[ "ง" == [กขค] ]] || echo c1n; [[ "ข" == [ก-ฮ] ]] && echo r1; [[ "a" == [ก-ฮ] ]] || echo r1n; [[ "a" == [!ก-ฮ] ]] && echo neg; [[ "ข" == [!ก-ฮ] ]] || echo negn; [[ "🦀" == [🦀🐟] ]] && echo emo; [[ "ก" == \ก ]] && echo esc; [[ "[" == [ ]] && echo unclosed; [[ "]" == []ก] && "ก" == []ก] ]] && echo leadbr; case "ข" in [ก-ค]) echo case_ok;; esac; mkdir -p ug5; touch ug5/ก ug5/ข ug5/กข ug5/🦀; printf "%s\n" ug5/? | LC_ALL=C sort; echo ug5/[กข] ug5/[ก-ข]; rm -r ug5'
+same_as_bash "utf8 match/ifs: paramexp # ## % %% / //" \
+    'x="กขค"; echo "[${x#?}][${x##?}][${x#*}][${x##*}][${x%?}][${x%%?}][${x%*}][${x%%*}][${x#[กข]}][${x%[ขค]}]"; echo "[${x/?/X}][${x//?/X}][${x//[กค]/X}][${x/#?/X}][${x/%?/X}]"; y="aก🦀b"; echo "[${y//?/X}][${y#a?}][${y%?b}]"'
+same_as_bash "utf8 match/ifs: regex =~" \
+    '[[ "ก" =~ ^.$ ]] && echo d3; [[ "🦀" =~ ^.$ ]] && echo d4; [[ "กข" =~ ^..$ ]] && echo d2; [[ "กขค" =~ ^ก.+ค$ ]] && echo plus; [[ "กข" =~ ^[ก-ฮ]+$ ]] && echo cls; [[ "abc" =~ [ก-ฮ] ]] || echo nocls; [[ "abc" =~ ^[^ก-ฮ]+$ ]] && echo neg; [[ "กขขขค" =~ ^กข+ค$ ]] && echo qplus; [[ "กค" =~ ^กข*ค$ ]] && echo qstar; [[ "กค" =~ ^กข?ค$ && "กขค" =~ ^กข?ค$ ]] && echo qopt'
+same_as_bash "utf8 match/ifs: multibyte IFS word splitting and \"\$*\"" \
+    'IFS="·"; s="·ก·ข··ค·"; printf "[%s]" $s; echo; IFS="ก"; s="ขค"; printf "[%s]" $s | od -An -tx1; IFS="🦀"; s="a🦀b🦀c"; printf "[%s]" $s; echo; s="a🐟b"; printf "[%s]" $s; echo; IFS="·"; set -- ก ข ค; echo "[$*]"; IFS="🦀"; set -- x y z; echo "[$*]"; IFS="·"; x="ก··ข"; printf "[%s]" $x"z"; echo; x="ก·ข·"; printf "[%s]" $x"z"; echo; x="·ก"; printf "[%s]" "z"$x; echo; x="ก·ข··ค"; a=($x); printf "[%s]" "${a[@]}"; echo'
+same_as_bash "utf8 match/ifs: POSIX non-whitespace IFS delimiters" \
+    'IFS=:; s="a:b::c:"; printf "[%s]" $s; echo; s=":"; printf "[%s]" $s; echo; s="::"; printf "[%s]" $s; echo; IFS=" :"; s=" a : b :: c : "; printf "[%s]" $s; echo'
+same_as_bash "utf8 match/ifs: read with custom and multibyte IFS" \
+    'printf "ก·ข·ค·ง\n" | { IFS="·" read a b c; printf "[%s|%s|%s]\n" "$a" "$b" "$c"; }; printf "ก·ข··ค·ง\n" | { IFS="·" read a b c; printf "[%s|%s|%s]\n" "$a" "$b" "$c"; }; printf "·ก·\n" | { IFS="·" read a; printf "[%s]\n" "$a"; }; printf "  ก  \n" | { IFS=" ·" read a; printf "[%s]\n" "$a"; }; printf "a🦀b🦀c\n" | { IFS="🦀" read a b c; printf "[%s|%s|%s]\n" "$a" "$b" "$c"; }; printf "a:b:c:d\n" | { IFS=: read a b c; printf "[%s|%s|%s]\n" "$a" "$b" "$c"; }; printf "  a : b : c : d  \n" | { IFS=" :" read a b c; printf "[%s|%s|%s]\n" "$a" "$b" "$c"; }; printf "a:b:\n" | { IFS=: read a b; printf "[%s|%s]\n" "$a" "$b"; }; printf "a:b:c:\n" | { IFS=: read a b; printf "[%s|%s]\n" "$a" "$b"; }; printf "  a  \n" | { IFS="" read a; printf "[%s]\n" "$a"; }; printf "a b c\n" | { IFS="" read a b; printf "[%s|%s]\n" "$a" "$b"; }'
+
 # Invocation: same argv to both shells. -c is a boolean flag and the command
 # is the first operand, so options may follow it. Claude Code runs
 # `$SHELL -c -l '<cmd>'`; zish used to take `-l` as the command string.
