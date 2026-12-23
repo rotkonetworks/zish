@@ -509,9 +509,9 @@ fn evaluateTestPrimaryFlat(shell: *Shell, args: []const []const u8) bool {
 }
 
 // Field-splitting delimiters ($IFS). An unset $IFS means the default
-// whitespace set; an explicitly empty $IFS yields "", and tokenizeAny with an
-// empty delimiter set returns the input as a single field (no splitting) —
-// which is exactly the POSIX behavior for IFS="".
+// whitespace set; an explicitly empty $IFS yields "", and glob.IfsSplitter with
+// an empty delimiter set returns the input as a single field (no splitting) —
+// matching POSIX behavior for IFS="".
 fn ifsDelimiters(shell: *Shell) []const u8 {
     return shell.variables.get("IFS") orelse " \t\n";
 }
@@ -4149,13 +4149,14 @@ fn reAtomMatches(atom: []const u8, ch: glob.Utf8Char) bool {
         const esc = glob.decodeUtf8At(atom, 1);
         return esc.valid == ch.valid and esc.cp == ch.cp;
     }
-    if (atom[0] == '.') return true;
+    if (atom[0] == '.') return ch.valid;
     if (atom[0] == '[') return reClassMatches(atom, ch);
     const lit = glob.decodeUtf8At(atom, 0);
     return lit.valid == ch.valid and lit.cp == ch.cp;
 }
 
 fn reClassMatches(class: []const u8, ch: glob.Utf8Char) bool {
+    if (!ch.valid) return false;
     // class is like "[...]" or "[^...]"
     if (class.len < 2 or class[class.len - 1] != ']') return false;
     var start: usize = 1;

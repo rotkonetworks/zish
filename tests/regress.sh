@@ -1365,18 +1365,54 @@ same_as_bash "mixed \$'\\x01' in var, echo, [[ ]] (#34)" 'v=x$'\''\x01\x02\x03\x
 same_as_bash "mixed \$'\\x01' through alias rewrite (#34)" 'shopt -s expand_aliases; alias e=printf
 e "%s" x$'\''\x01\x02\x03\x04\x05'\''y | od -An -tx1'
 
+UTF8_LOCALE=""
+for _loc in C.UTF-8 C.utf8 en_US.UTF-8 en_US.utf8 UTF-8; do
+    if [ "$(LC_ALL="$_loc" "$BASH_BIN" -c 's="ก"; echo ${#s}' 2>/dev/null)" = "1" ]; then
+        UTF8_LOCALE="$_loc"
+        break
+    fi
+done
+
+# Differential test against bash running in a UTF-8 locale. zish is always
+# UTF-8 regardless of LC_ALL, so $ZISH runs under the caller's environment
+# while $BASH_BIN uses $UTF8_LOCALE.
+same_as_bash_utf8() {
+    local name="$1" script="$2"
+    selected "$name" || { SKIP=$((SKIP + 1)); return; }
+    if [ ! -x "$BASH_BIN" ] || [ -z "$UTF8_LOCALE" ]; then SKIP=$((SKIP + 1)); return; fi
+
+    local got want gs ws
+    got=$(cd "$WORK" && timeout 10 "$ZISH" -c "$script" 2>/dev/null); gs=$?
+    want=$(cd "$WORK" && LC_ALL="$UTF8_LOCALE" timeout 10 "$BASH_BIN" -c "$script" 2>/dev/null); ws=$?
+
+    if [ "$got" = "$want" ] && [ "$gs" = "$ws" ]; then
+        report_pass "$name"
+        [ "$VERBOSE" = 1 ] && printf '        %s\n' "$(dim "$script")"
+    else
+        report_fail "$name" "$want (status $ws)" "$got (status $gs)" "bash($UTF8_LOCALE) differential: $script"
+    fi
+}
+
 # --- UTF-8 glob, paramexp, regex, and multibyte IFS ---
-same_as_bash "utf8 match/ifs: glob ? and [...]" \
+same_as_bash_utf8 "utf8 match/ifs: glob ? and [...]" \
     '[[ "ก" == ? ]] && echo q1; [[ "กข" == ? ]] || echo q2n; [[ "กข" == ?? ]] && echo q2; [[ "🦀" == ? ]] && echo q4; [[ "ก" == [กขค] ]] && echo c1; [[ "ง" == [กขค] ]] || echo c1n; [[ "ข" == [ก-ฮ] ]] && echo r1; [[ "a" == [ก-ฮ] ]] || echo r1n; [[ "a" == [!ก-ฮ] ]] && echo neg; [[ "ข" == [!ก-ฮ] ]] || echo negn; [[ "🦀" == [🦀🐟] ]] && echo emo; [[ "ก" == \ก ]] && echo esc; [[ "[" == [ ]] && echo unclosed; [[ "]" == []ก] && "ก" == []ก] ]] && echo leadbr; case "ข" in [ก-ค]) echo case_ok;; esac; mkdir -p ug5; touch ug5/ก ug5/ข ug5/กข ug5/🦀; printf "%s\n" ug5/? | LC_ALL=C sort; echo ug5/[กข] ug5/[ก-ข]; rm -r ug5'
-same_as_bash "utf8 match/ifs: paramexp # ## % %% / //" \
+same_as_bash_utf8 "utf8 match/ifs: paramexp # ## % %% / //" \
     'x="กขค"; echo "[${x#?}][${x##?}][${x#*}][${x##*}][${x%?}][${x%%?}][${x%*}][${x%%*}][${x#[กข]}][${x%[ขค]}]"; echo "[${x/?/X}][${x//?/X}][${x//[กค]/X}][${x/#?/X}][${x/%?/X}]"; y="aก🦀b"; echo "[${y//?/X}][${y#a?}][${y%?b}]"'
-same_as_bash "utf8 match/ifs: regex =~" \
-    '[[ "ก" =~ ^.$ ]] && echo d3; [[ "🦀" =~ ^.$ ]] && echo d4; [[ "กข" =~ ^..$ ]] && echo d2; [[ "กขค" =~ ^ก.+ค$ ]] && echo plus; [[ "กข" =~ ^[ก-ฮ]+$ ]] && echo cls; [[ "abc" =~ [ก-ฮ] ]] || echo nocls; [[ "abc" =~ ^[^ก-ฮ]+$ ]] && echo neg; [[ "กขขขค" =~ ^กข+ค$ ]] && echo qplus; [[ "กค" =~ ^กข*ค$ ]] && echo qstar; [[ "กค" =~ ^กข?ค$ && "กขค" =~ ^กข?ค$ ]] && echo qopt'
-same_as_bash "utf8 match/ifs: multibyte IFS word splitting and \"\$*\"" \
-    'IFS="·"; s="·ก·ข··ค·"; printf "[%s]" $s; echo; IFS="ก"; s="ขค"; printf "[%s]" $s | od -An -tx1; IFS="🦀"; s="a🦀b🦀c"; printf "[%s]" $s; echo; s="a🐟b"; printf "[%s]" $s; echo; IFS="·"; set -- ก ข ค; echo "[$*]"; IFS="🦀"; set -- x y z; echo "[$*]"; IFS="·"; x="ก··ข"; printf "[%s]" $x"z"; echo; x="ก·ข·"; printf "[%s]" $x"z"; echo; x="·ก"; printf "[%s]" "z"$x; echo; x="ก·ข··ค"; a=($x); printf "[%s]" "${a[@]}"; echo'
-same_as_bash "utf8 match/ifs: POSIX non-whitespace IFS delimiters" \
-    'IFS=:; s="a:b::c:"; printf "[%s]" $s; echo; s=":"; printf "[%s]" $s; echo; s="::"; printf "[%s]" $s; echo; IFS=" :"; s=" a : b :: c : "; printf "[%s]" $s; echo'
-same_as_bash "utf8 match/ifs: read with custom and multibyte IFS" \
+same_as_bash_utf8 "utf8 match/ifs: regex =~" \
+    '[[ "ก" =~ ^.$ ]] && echo d3; [[ "🦀" =~ ^.$ ]] && echo d4; [[ "กข" =~ ^..$ ]] && echo d2; [[ "กขค" =~ ^ก.+ค$ ]] && echo plus; [[ "กข" =~ ^[กข]+$ ]] && echo cls; [[ "กขขขค" =~ ^กข+ค$ ]] && echo qplus; [[ "กค" =~ ^กข*ค$ ]] && echo qstar; [[ "กค" =~ ^กข?ค$ && "กขค" =~ ^กข?ค$ ]] && echo qopt; [[ $'\''\xe0'\'' =~ . ]] || echo dot_inv; [[ $'\''\xe0'\'' =~ [^a] ]] || echo neg_inv; [[ $'\''\xe0'\'' =~ [$'\''\xe0'\''] ]] || echo cls_inv; [[ $'\''\xe0'\'' =~ $'\''\xe0'\'' ]] && echo lit_inv'
+# zish matches non-ASCII bracket ranges in codepoint order (glibc C.UTF-8
+# rejects non-ASCII regex ranges with "Invalid collation character").
+expect "utf8 match/ifs: regex codepoint ranges" \
+'cls
+nocls
+neg' \
+    0 \
+    '[[ "กข" =~ ^[ก-ฮ]+$ ]] && echo cls; [[ "abc" =~ [ก-ฮ] ]] || echo nocls; [[ "abc" =~ ^[^ก-ฮ]+$ ]] && echo neg'
+same_as_bash_utf8 "utf8 match/ifs: multibyte IFS word splitting and \"\$*\"" \
+    'IFS="·"; s="·ก·ข··ค·"; printf "[%s]" $s; echo; IFS="ก"; s="ขค"; printf "[%s]" $s | od -An -tx1; IFS="🦀"; s="a🦀b🦀c"; printf "[%s]" $s; echo; s="a🐟b"; printf "[%s]" $s; echo; IFS="·"; set -- ก ข ค; echo "[$*]"; a=(x y z); echo "[${a[*]}]"; IFS="🦀"; set -- x y z; echo "[$*]"; IFS=""; echo "[${a[*]}]"; IFS="·"; x="ก··ข"; printf "[%s]" $x"z"; echo; x="ก·ข·"; printf "[%s]" $x"z"; echo; x="·ก"; printf "[%s]" "z"$x; echo; x="ก·ข··ค"; a=($x); printf "[%s]" "${a[@]}"; echo'
+same_as_bash_utf8 "utf8 match/ifs: POSIX non-whitespace IFS delimiters" \
+    'IFS=:; s="a:b::c:"; printf "[%s]" $s; echo; s=":"; printf "[%s]" $s; echo; s="::"; printf "[%s]" $s; echo; IFS=" :"; s=" a : b :: c : "; printf "[%s]" $s; echo; IFS=$'\''\r'\''; s=$'\''\r\ra\r\rb\r\r'\''; printf "[%s]" $s; echo; IFS=$'\''\v'\''; s=$'\''\v\va\v\vb\v\v'\''; printf "[%s]" $s; echo; IFS=$'\''\f'\''; s=$'\''\f\fa\f\fb\f\f'\''; printf "[%s]" $s; echo'
+same_as_bash_utf8 "utf8 match/ifs: read with custom and multibyte IFS" \
     'printf "ก·ข·ค·ง\n" | { IFS="·" read a b c; printf "[%s|%s|%s]\n" "$a" "$b" "$c"; }; printf "ก·ข··ค·ง\n" | { IFS="·" read a b c; printf "[%s|%s|%s]\n" "$a" "$b" "$c"; }; printf "·ก·\n" | { IFS="·" read a; printf "[%s]\n" "$a"; }; printf "  ก  \n" | { IFS=" ·" read a; printf "[%s]\n" "$a"; }; printf "a🦀b🦀c\n" | { IFS="🦀" read a b c; printf "[%s|%s|%s]\n" "$a" "$b" "$c"; }; printf "a:b:c:d\n" | { IFS=: read a b c; printf "[%s|%s|%s]\n" "$a" "$b" "$c"; }; printf "  a : b : c : d  \n" | { IFS=" :" read a b c; printf "[%s|%s|%s]\n" "$a" "$b" "$c"; }; printf "a:b:\n" | { IFS=: read a b; printf "[%s|%s]\n" "$a" "$b"; }; printf "a:b:c:\n" | { IFS=: read a b; printf "[%s|%s]\n" "$a" "$b"; }; printf "  a  \n" | { IFS="" read a; printf "[%s]\n" "$a"; }; printf "a b c\n" | { IFS="" read a b; printf "[%s|%s]\n" "$a" "$b"; }'
 
 # Invocation: same argv to both shells. -c is a boolean flag and the command

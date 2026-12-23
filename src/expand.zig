@@ -567,15 +567,21 @@ pub fn allocOpt(sh: *Shell, input: []const u8, expand_tilde: bool) ![]const u8 {
                 // check for array expansion: ${arr[@]} or ${arr[*]} or ${arr[n]}
                 if (std.mem.endsWith(u8, var_name, "[@]") or std.mem.endsWith(u8, var_name, "[*]")) {
                     // expand all array elements
+                    const is_star = std.mem.endsWith(u8, var_name, "[*]");
                     const arr_name = var_name[0 .. var_name.len - 3];
                     if (sh.getArrayAll(arr_name)) |elements| {
                         // skip to closing brace
                         while (i < input.len and input[i] != '}') i += 1;
                         if (i < input.len and input[i] == '}') i += 1;
 
-                        // join elements with spaces
+                        const sep: []const u8 = if (!is_star)
+                            " "
+                        else if (sh.variables.get("IFS")) |ifs|
+                            (if (ifs.len > 0) ifs[0..glob.decodeUtf8At(ifs, 0).len] else "")
+                        else
+                            " ";
                         for (elements, 0..) |elem, idx| {
-                            if (idx > 0) try result.append(sh.allocator, ' ');
+                            if (idx > 0 and sep.len > 0) try result.appendSlice(sh.allocator, sep);
                             try result.appendSlice(sh.allocator, elem);
                         }
                         continue;

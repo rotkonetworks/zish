@@ -292,7 +292,7 @@ pub fn isIfsChar(ifs: []const u8, ch: Utf8Char) bool {
 
 pub inline fn isIfsWhitespace(ifs: []const u8, ch: Utf8Char) bool {
     return ch.valid and
-        (ch.cp == ' ' or ch.cp == '\t' or ch.cp == '\n') and
+        (ch.cp == ' ' or ch.cp == '\t' or ch.cp == '\n' or ch.cp == '\r' or ch.cp == 0x0b or ch.cp == 0x0c) and
         std.mem.indexOfScalar(u8, ifs, @intCast(ch.cp)) != null;
 }
 
@@ -517,4 +517,11 @@ test "IfsSplitter handles POSIX and multibyte IFS" {
 
     var it9 = IfsSplitter.init("", " \t\n");
     try std.testing.expect(it9.next() == null);
+
+    inline for ([_][]const u8{ "\r", "\x0b", "\x0c" }) |ws| {
+        var it_ws = IfsSplitter.init(ws ++ ws ++ "a" ++ ws ++ ws ++ "b" ++ ws ++ ws, ws);
+        try std.testing.expectEqualStrings("a", it_ws.next().?);
+        try std.testing.expectEqualStrings("b", it_ws.next().?);
+        try std.testing.expect(it_ws.next() == null);
+    }
 }
