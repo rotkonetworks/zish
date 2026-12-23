@@ -346,34 +346,87 @@ pub const PosTracker = struct {
     via_newline: bool = false,
 
     pub fn newline(self: *PosTracker, cont_marker_len: u16) void {
-        self.row += 1;
+        if (!(self.col == 0 and self.row > 0 and !self.via_newline)) {
+            self.row += 1;
+        }
         self.col = cont_marker_len;
         self.via_newline = true;
+    }
+
+    pub fn tab(self: *PosTracker, w: u16) void {
+        if (self.col == 0 and self.row > 0 and !self.via_newline) {
+            self.row -= 1;
+            if (w > 0) self.col = w - 1;
+            return;
+        }
+        const next_col: u32 = ((@as(u32, self.col) / 8) + 1) * 8;
+        if (w > 0 and next_col >= w) {
+            self.col = w - 1;
+        } else {
+            self.col = @intCast(@min(next_col, std.math.maxInt(u16)));
+        }
+        self.via_newline = false;
+    }
+
+    pub fn advancePrompt(self: *PosTracker, s: []const u8, w: u16) void {
+        var i: usize = 0;
+        while (i < s.len) {
+            const c = s[i];
+            if (c == 0x1b) {
+                i = unicode.skipEscape(s, i);
+                continue;
+            }
+            if (c == '\n') {
+                self.newline(0);
+                i += 1;
+                continue;
+            }
+            if (c == '\r') {
+                if (self.col == 0 and self.row > 0 and !self.via_newline) {
+                    self.row -= 1;
+                }
+                self.col = 0;
+                self.via_newline = true;
+                i += 1;
+                continue;
+            }
+            if (c == '\t') {
+                self.tab(w);
+                i += 1;
+                continue;
+            }
+            const cl = unicode.nextCluster(s, i);
+            self.advance(cl.width, w);
+            i += cl.byte_len;
+        }
     }
 
     pub fn advance(self: *PosTracker, cw: u2, w: u16) void {
         if (cw == 0) return;
         if (w == 0) {
             self.col +|= cw;
+            self.via_newline = false;
             return;
         }
-        if (cw > 1 and self.col + cw > w and self.col > 0) {
+        const col_w: u32 = @as(u32, self.col) + cw;
+        if (cw > 1 and col_w > w and self.col > 0) {
             // Wide glyph cannot fit in the 1 remaining cell: terminal leaves
             // the last cell blank, wraps, and draws the glyph at col 0..cw.
-            self.row += 1;
+            self.row +|= 1;
             self.col = cw;
             self.via_newline = false;
             if (self.col >= w) {
-                self.row += 1;
+                self.row +|= 1;
                 self.col = 0;
             }
             return;
         }
-        self.col += cw;
-        if (self.col >= w) {
-            self.row += 1;
+        self.via_newline = false;
+        if (col_w >= w) {
+            self.row +|= 1;
             self.col = 0;
-            self.via_newline = false;
+        } else {
+            self.col = @intCast(col_w);
         }
     }
 };
@@ -739,34 +792,42 @@ pub const TermView = struct {
         // selectable-excludable and would land in copied text.
         const cont_marker_len: u16 = 0;
 
-        // When the prompt is wider than the terminal it is truncated on emit to
-        // (w-4) visible cols + ".. " (see the prompt-emit branch below), so it
-        // occupies that many columns on screen, NOT prompt_visible_len. Seed the
-        // position trackers with the on-screen width or the wrap math is off by
-        // (prompt_visible_len - effective) columns — a horizontal desync in
-        // narrow windows.
-        const truncated_prompt = w > 0 and prompt_visible_len >= w;
-        const prompt_trunc = if (truncated_prompt)
-            unicode.truncateAnsiPrefix(prompt, w -| 4)
+        // When a single-line prompt is wider than the terminal it is truncated
+        // on emit to (w-4) visible cols + ".. " (or a shortened ".. " suffix
+        // when w <= 3). Multi-line prompts are not truncated; their exact
+        // ending (row, col, via_newline) is tracked across all lines.
+        const is_multiline_prompt = std.mem.indexOfAny(u8, prompt, "\n\r") != null;
+        const truncated_prompt = !is_multiline_prompt and w > 0 and prompt_visible_len >= w;
+        const prompt_trunc = if (truncated_prompt and w >= 4)
+            unicode.truncateAnsiPrefix(prompt, w - 4)
         else
             unicode.WidthPrefix{ .byte_len = prompt.len, .cols = prompt_visible_len };
-        const effective_prompt_vis: u16 = if (truncated_prompt)
-            @intCast(prompt_trunc.cols + 3)
-        else
-            prompt_visible_len;
+        var prompt_pos = PosTracker{};
+        if (truncated_prompt) {
+            prompt_pos.col = if (w <= 3) w -| 1 else @intCast(prompt_trunc.cols + 3);
+        } else if (is_multiline_prompt or std.mem.indexOfScalar(u8, prompt, '\t') != null) {
+            prompt_pos.advancePrompt(prompt, w);
+        } else {
+            prompt_pos.col = prompt_visible_len;
+        }
 
         // compute cursor position in content
-        var cursor_pos = PosTracker{ .col = effective_prompt_vis };
+        var cursor_pos = prompt_pos;
         const cursor_slice = text[0..buf.cursor];
         var ci: usize = 0;
         while (ci < cursor_slice.len) {
             if (cursor_slice[ci] == '\n') {
                 cursor_pos.newline(cont_marker_len);
                 ci += 1;
+            } else if (cursor_slice[ci] == '\t') {
+                const spaces: u16 = 8 - (cursor_pos.col % 8);
+                var sp: u16 = 0;
+                while (sp < spaces) : (sp += 1) cursor_pos.advance(1, w);
+                ci += 1;
             } else {
-                const clen = unicode.utf8CharLen(cursor_slice, ci);
-                cursor_pos.advance(unicode.codepointWidth(cursor_slice, ci, clen), w);
-                ci += clen;
+                const cl = unicode.nextCluster(cursor_slice, ci);
+                cursor_pos.advance(cl.width, w);
+                ci += cl.byte_len;
             }
         }
 
@@ -786,17 +847,21 @@ pub const TermView = struct {
         // clear from start of our region to end of screen
         _ = self.emit("\x1b[J");
 
-        // emit prompt — truncate if wider than terminal
+        // emit prompt — truncate if single-line and wider than terminal
         if (truncated_prompt) {
-            _ = self.emit(prompt[0..prompt_trunc.byte_len]);
-            _ = self.emit("\x1b[0m.. ");
+            if (w <= 3) {
+                _ = self.emit("\x1b[0m");
+                _ = self.emit(".. "[0 .. w -| 1]);
+            } else {
+                _ = self.emit(prompt[0..prompt_trunc.byte_len]);
+                _ = self.emit("\x1b[0m.. ");
+            }
         } else {
             _ = self.emit(prompt);
         }
 
-        // track rendering position as we emit (seed with the on-screen prompt
-        // width, matching cursor_pos.col above — see effective_prompt_vis note)
-        var render_pos = PosTracker{ .col = effective_prompt_vis };
+        // track rendering position as we emit (seeded identically to cursor_pos)
+        var render_pos = prompt_pos;
 
         // emit content with syntax highlighting and continuation markers
         var hl = SyntaxHighlighter{};
@@ -815,11 +880,21 @@ pub const TermView = struct {
                 hl.first_word = true;
                 render_pos.newline(cont_marker_len);
                 ti += 1;
+            } else if (text[ti] == '\t') {
+                hl.flushWord(self);
+                const spaces: u16 = 8 - (render_pos.col % 8);
+                var sp: u16 = 0;
+                while (sp < spaces) : (sp += 1) {
+                    if (self.out_len > RENDER_BUF_SIZE - 256) try self.flush();
+                    _ = self.emitByte(' ');
+                    render_pos.advance(1, w);
+                }
+                ti += 1;
             } else {
-                const clen = unicode.utf8CharLen(text, ti);
-                hl.feedChar(self, text[ti .. ti + clen]);
-                render_pos.advance(unicode.codepointWidth(text, ti, clen), w);
-                ti += clen;
+                const cl = unicode.nextCluster(text, ti);
+                hl.feedChar(self, text[ti .. ti + cl.byte_len]);
+                render_pos.advance(cl.width, w);
+                ti += cl.byte_len;
             }
         }
         hl.flushWord(self);
@@ -875,11 +950,22 @@ pub const TermView = struct {
         var i: usize = 0;
         while (i < s.len) {
             if (s[i] == '\n') break;
-            const clen = unicode.utf8CharLen(s, i);
-            if (self.out_len + clen > RENDER_BUF_SIZE - 64) break;
-            _ = self.emit(s[i .. i + clen]);
-            pos.advance(unicode.codepointWidth(s, i, clen), w);
-            i += clen;
+            if (s[i] == '\t') {
+                const spaces: u16 = 8 - (pos.col % 8);
+                if (self.out_len + spaces > RENDER_BUF_SIZE - 64) break;
+                var sp: u16 = 0;
+                while (sp < spaces) : (sp += 1) {
+                    _ = self.emitByte(' ');
+                    pos.advance(1, w);
+                }
+                i += 1;
+                continue;
+            }
+            const cl = unicode.nextCluster(s, i);
+            if (self.out_len + cl.byte_len > RENDER_BUF_SIZE - 64) break;
+            _ = self.emit(s[i .. i + cl.byte_len]);
+            pos.advance(cl.width, w);
+            i += cl.byte_len;
         }
     }
 
@@ -1073,4 +1159,52 @@ test "EditBuffer deleteByteRange, transposeChars, and UTF-8 set truncation" {
     try std.testing.expectEqual(@as(usize, 1), buf.insertSlice("xก"));
     try std.testing.expectEqual(@as(u16, LINE_BUF_SIZE - 1), buf.len);
     try std.testing.expect(std.unicode.utf8ValidateSlice(buf.slice()));
+}
+
+test "PosTracker.advancePrompt handles multi-line ANSI, wrapping, tabs, emoji, and u16 edge" {
+    var p = PosTracker{};
+    p.advancePrompt("line1\n> ", 80);
+    try std.testing.expectEqual(@as(u16, 1), p.row);
+    try std.testing.expectEqual(@as(u16, 2), p.col);
+    try std.testing.expect(!p.via_newline);
+
+    p = .{};
+    p.advancePrompt("\n\x1b[1;37muser\x1b[0m 📦\n\x1b[1;32m❯\x1b[0m ", 80);
+    try std.testing.expectEqual(@as(u16, 2), p.row);
+    try std.testing.expectEqual(@as(u16, 2), p.col);
+
+    p = .{};
+    p.advancePrompt("\nabcdefghij\n> ", 6);
+    try std.testing.expectEqual(@as(u16, 3), p.row);
+    try std.testing.expectEqual(@as(u16, 2), p.col);
+
+    // Exact-width line followed by \n consumes deferred wrap instead of double-incrementing.
+    p = .{};
+    p.advancePrompt("123456\n> ", 6);
+    try std.testing.expectEqual(@as(u16, 1), p.row);
+    try std.testing.expectEqual(@as(u16, 2), p.col);
+
+    // Trailing \n leaves via_newline=true so positionCursor does not undo the row.
+    p = .{};
+    p.advancePrompt("line1\n", 80);
+    try std.testing.expectEqual(@as(u16, 1), p.row);
+    try std.testing.expectEqual(@as(u16, 0), p.col);
+    try std.testing.expect(p.via_newline);
+
+    // Tab stops and emoji clusters.
+    p = .{};
+    p.advancePrompt("ab\t> ", 80);
+    try std.testing.expectEqual(@as(u16, 0), p.row);
+    try std.testing.expectEqual(@as(u16, 10), p.col);
+
+    p = .{};
+    p.advancePrompt("🇹🇭 👍🏽> ", 80);
+    try std.testing.expectEqual(@as(u16, 0), p.row);
+    try std.testing.expectEqual(@as(u16, 7), p.col);
+
+    // Wide char at u16 max width must not overflow.
+    p = .{ .row = 0, .col = 65534 };
+    p.advance(2, 65535);
+    try std.testing.expectEqual(@as(u16, 1), p.row);
+    try std.testing.expectEqual(@as(u16, 2), p.col);
 }

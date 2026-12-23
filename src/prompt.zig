@@ -7,72 +7,135 @@ const posix = compat.posix;
 const Shell = @import("Shell.zig");
 const unicode = @import("unicode.zig");
 
+pub const PROMPT_BUF_SIZE = 1024;
+
 pub const PromptInfo = struct {
     slice: []const u8,
     visible_len: u16,
 };
 
+fn safePrefixLen(s: []const u8, max_bytes: usize) usize {
+    var i: usize = 0;
+    while (i < s.len) {
+        if (s[i] == 0x1b) {
+            const next = unicode.skipEscape(s, i);
+            if (next > max_bytes) break;
+            i = next;
+            continue;
+        }
+        const clen = unicode.utf8CharLen(s, i);
+        if (clen == 0 or i + clen > max_bytes) break;
+        i += clen;
+    }
+    return i;
+}
+
+/// Advance visible column count across `s`, skipping ANSI escapes, resetting
+/// to 0 on CR/LF, expanding tabs to 8-column stops, and saturating at u16 max.
+fn advanceVisibleWidth(cur: u16, s: []const u8) u16 {
+    var v: usize = cur;
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        if (c == 0x1b) {
+            i = unicode.skipEscape(s, i);
+            continue;
+        }
+        if (c == '\n' or c == '\r') {
+            v = 0;
+            i += 1;
+            continue;
+        }
+        if (c == '\t') {
+            v = ((v / 8) + 1) * 8;
+            i += 1;
+            continue;
+        }
+        const cl = unicode.nextCluster(s, i);
+        v += cl.width;
+        i += cl.byte_len;
+    }
+    return @intCast(@min(v, std.math.maxInt(u16)));
+}
+
 // Expand a bash-style PS1 string into `buf`, honouring the common backslash
 // escapes. `\[` / `\]` mark non-printing regions whose bytes are emitted but
 // excluded from the visible-width count. Returns the rendered prompt.
-fn expandPS1(allocator: std.mem.Allocator, ps1: []const u8, buf: *[256]u8) PromptInfo {
+fn expandPS1(allocator: std.mem.Allocator, ps1: []const u8, buf: *[PROMPT_BUF_SIZE]u8) PromptInfo {
     var len: usize = 0;
     var visible: u16 = 0;
     var nonprint = false; // inside a \[ ... \] region
+    var np_start: ?usize = null;
+    var truncated = false;
 
     const put = struct {
-        fn f(b: *[256]u8, l: *usize, v: *u16, np: bool, s: []const u8) void {
+        fn f(b: *[PROMPT_BUF_SIZE]u8, l: *usize, v: *u16, np: bool, trunc: *bool, s: []const u8) void {
+            if (trunc.* or s.len == 0) return;
             const avail = b.len -| l.*;
-            if (avail == 0 or s.len == 0) return;
-            const take = if (s.len > avail) unicode.utf8FloorBoundary(s, avail) else s.len;
+            if (avail == 0) {
+                trunc.* = true;
+                return;
+            }
+            if (np and s.len > avail) {
+                trunc.* = true;
+                return;
+            }
+            const take = if (s.len > avail) safePrefixLen(s, avail) else s.len;
+            if (take < s.len) trunc.* = true;
             if (take == 0) return;
             @memcpy(b[l.* .. l.* + take], s[0..take]);
             l.* += take;
-            if (!np) v.* +|= @intCast(unicode.visibleWidthAnsi(s[0..take]));
+            if (!np) v.* = advanceVisibleWidth(v.*, s[0..take]);
         }
     }.f;
 
     var i: usize = 0;
-    while (i < ps1.len) {
+    while (i < ps1.len and !truncated) {
         const c = ps1[i];
         if (c != '\\') {
             if (c == 0x1b) {
                 const next = unicode.skipEscape(ps1, i);
-                put(buf, &len, &visible, true, ps1[i..next]);
+                put(buf, &len, &visible, true, &truncated, ps1[i..next]);
                 i = next;
                 continue;
             }
-            const clen = unicode.utf8CharLen(ps1, i);
-            put(buf, &len, &visible, nonprint, ps1[i .. i + clen]);
-            i += clen;
+            const cl = unicode.nextCluster(ps1, i);
+            put(buf, &len, &visible, nonprint, &truncated, ps1[i .. i + cl.byte_len]);
+            i += cl.byte_len;
             continue;
         }
         // backslash escape
         i += 1;
         if (i >= ps1.len) {
-            put(buf, &len, &visible, nonprint, "\\");
+            put(buf, &len, &visible, nonprint, &truncated, "\\");
             break;
         }
         const e = ps1[i];
         i += 1;
         switch (e) {
-            '[' => nonprint = true,
-            ']' => nonprint = false,
-            '\\' => put(buf, &len, &visible, nonprint, "\\"),
-            'n' => put(buf, &len, &visible, nonprint, "\n"),
-            'r' => put(buf, &len, &visible, nonprint, "\r"),
+            '[' => {
+                if (!nonprint) np_start = len;
+                nonprint = true;
+            },
+            ']' => {
+                nonprint = false;
+                np_start = null;
+            },
+            '\\' => put(buf, &len, &visible, nonprint, &truncated, "\\"),
+            'n' => put(buf, &len, &visible, nonprint, &truncated, "\n"),
+            'r' => put(buf, &len, &visible, nonprint, &truncated, "\r"),
             't' => { // HH:MM:SS (UTC)
                 var tb: [16]u8 = undefined;
-                put(buf, &len, &visible, nonprint, ps1Time(&tb));
+                put(buf, &len, &visible, nonprint, &truncated, ps1Time(&tb));
             },
             'd' => { // Weekday Mon DD (UTC)
                 var db: [32]u8 = undefined;
-                put(buf, &len, &visible, nonprint, ps1Date(&db));
+                put(buf, &len, &visible, nonprint, &truncated, ps1Date(&db));
             },
             'u' => {
                 const user = compat.getEnvVarOwned(allocator, "USER") catch "";
                 defer if (user.len > 0) allocator.free(user);
-                put(buf, &len, &visible, nonprint, user);
+                put(buf, &len, &visible, nonprint, &truncated, user);
             },
             'h', 'H' => {
                 var hb: [posix.HOST_NAME_MAX]u8 = undefined;
@@ -81,7 +144,7 @@ fn expandPS1(allocator: std.mem.Allocator, ps1: []const u8, buf: *[256]u8) Promp
                     const dot = std.mem.indexOfScalar(u8, host, '.') orelse host.len;
                     break :blk host[0..dot];
                 } else host;
-                put(buf, &len, &visible, nonprint, out);
+                put(buf, &len, &visible, nonprint, &truncated, out);
             },
             'w', 'W' => {
                 var cwd_buf: [256]u8 = undefined;
@@ -96,29 +159,33 @@ fn expandPS1(allocator: std.mem.Allocator, ps1: []const u8, buf: *[256]u8) Promp
                             break :dblk std.fmt.bufPrint(&pb, "~{s}", .{cwd[h.len..]}) catch cwd;
                         break :dblk cwd;
                     } else cwd;
-                    put(buf, &len, &visible, nonprint, disp);
+                    put(buf, &len, &visible, nonprint, &truncated, disp);
                 } else {
                     // \W: basename, or ~ for home, or / for root
                     if (home != null and std.mem.eql(u8, cwd, home.?)) {
-                        put(buf, &len, &visible, nonprint, "~");
+                        put(buf, &len, &visible, nonprint, &truncated, "~");
                     } else if (std.mem.eql(u8, cwd, "/")) {
-                        put(buf, &len, &visible, nonprint, "/");
+                        put(buf, &len, &visible, nonprint, &truncated, "/");
                     } else {
                         const base = std.fs.path.basename(cwd);
-                        put(buf, &len, &visible, nonprint, if (base.len == 0) cwd else base);
+                        put(buf, &len, &visible, nonprint, &truncated, if (base.len == 0) cwd else base);
                     }
                 }
             },
-            '$' => put(buf, &len, &visible, nonprint, if (compat.posix.geteuid() == 0) "#" else "$"),
-            'e' => put(buf, &len, &visible, nonprint, "\x1b"),
-            'a' => put(buf, &len, &visible, nonprint, "\x07"),
-            's' => put(buf, &len, &visible, nonprint, "zish"),
+            '$' => put(buf, &len, &visible, nonprint, &truncated, if (compat.posix.geteuid() == 0) "#" else "$"),
+            'e' => put(buf, &len, &visible, nonprint, &truncated, "\x1b"),
+            'a' => put(buf, &len, &visible, nonprint, &truncated, "\x07"),
+            's' => put(buf, &len, &visible, nonprint, &truncated, "zish"),
             else => {
                 // unknown escape: emit backslash + char literally
                 var eb: [2]u8 = .{ '\\', e };
-                put(buf, &len, &visible, nonprint, eb[0..2]);
+                put(buf, &len, &visible, nonprint, &truncated, eb[0..2]);
             },
         }
+    }
+
+    if (truncated) {
+        if (np_start) |s| len = s;
     }
 
     return .{ .slice = buf[0..len], .visible_len = visible };
@@ -146,7 +213,7 @@ fn ps1Date(out: *[32]u8) []const u8 {
     return std.fmt.bufPrint(out, "{s} {s} {d:0>2}", .{ wday, mon, md.day_index + 1 }) catch "";
 }
 
-pub fn buildPrompt(self: *Shell, buf: *[256]u8) PromptInfo {
+pub fn buildPrompt(self: *Shell, buf: *[PROMPT_BUF_SIZE]u8) PromptInfo {
     // Custom PS1 overrides the built-in prompt when set (shell var or env).
     if (self.variables.get("PS1") orelse (posix.getenv("PS1"))) |ps1| {
         if (ps1.len > 0) return expandPS1(self.allocator, ps1, buf);
@@ -226,7 +293,7 @@ pub fn buildPrompt(self: *Shell, buf: *[256]u8) PromptInfo {
     // Calculate visible column width by stripping ANSI escapes and summing
     // Unicode display widths.
     const formatted = buf[0..len.len];
-    const visible: u16 = @intCast(unicode.visibleWidthAnsi(formatted));
+    const visible: u16 = advanceVisibleWidth(0, formatted);
 
     return .{
         .slice = formatted,
@@ -235,7 +302,7 @@ pub fn buildPrompt(self: *Shell, buf: *[256]u8) PromptInfo {
 }
 
 test "expandPS1 computes Unicode display width accurately" {
-    var buf: [256]u8 = undefined;
+    var buf: [PROMPT_BUF_SIZE]u8 = undefined;
 
     const p1 = expandPS1(std.testing.allocator, "\\[\\e[32m\\]ไทย❯ \\[\\e[0m\\]", &buf);
     try std.testing.expectEqual(@as(u16, 5), p1.visible_len);
@@ -248,4 +315,42 @@ test "expandPS1 computes Unicode display width accurately" {
 
     const p4 = expandPS1(std.testing.allocator, "\x1b[32mไทย> \x1b[0m", &buf);
     try std.testing.expectEqual(@as(u16, 5), p4.visible_len);
+
+    const p5 = expandPS1(std.testing.allocator, "line1\\n> ", &buf);
+    try std.testing.expectEqual(@as(u16, 2), p5.visible_len);
+
+    const p6 = expandPS1(std.testing.allocator, "\n\x1b[1;37muser\x1b[0m\n\x1b[1;32m❯\x1b[0m ", &buf);
+    try std.testing.expectEqual(@as(u16, 2), p6.visible_len);
+
+    const esc = "\x1b[38;5;208m";
+    var long_ps1_buf: [esc.len * 30 + 5]u8 = undefined;
+    var off: usize = 0;
+    for (0..30) |_| {
+        @memcpy(long_ps1_buf[off .. off + esc.len], esc);
+        off += esc.len;
+    }
+    @memcpy(long_ps1_buf[off..], "ok\n> ");
+    const p7 = expandPS1(std.testing.allocator, &long_ps1_buf, &buf);
+    try std.testing.expect(p7.slice.len > 300);
+    try std.testing.expect(std.mem.endsWith(u8, p7.slice, "ok\n> "));
+    try std.testing.expectEqual(@as(u16, 2), p7.visible_len);
+
+    // Tab stops expand to next multiple of 8.
+    const p8 = expandPS1(std.testing.allocator, "ab\t> ", &buf);
+    try std.testing.expectEqual(@as(u16, 10), p8.visible_len);
+
+    // Buffer cap never splits an ANSI escape sequence or drops a wide char for later ASCII.
+    var cap_ps1: [PROMPT_BUF_SIZE + 16]u8 = undefined;
+    @memset(cap_ps1[0 .. PROMPT_BUF_SIZE - 2], 'a');
+    @memcpy(cap_ps1[PROMPT_BUF_SIZE - 2 .. PROMPT_BUF_SIZE + 5], "\x1b[31m!x");
+    const p9 = expandPS1(std.testing.allocator, cap_ps1[0 .. PROMPT_BUF_SIZE + 5], &buf);
+    try std.testing.expectEqual(@as(usize, PROMPT_BUF_SIZE - 2), p9.slice.len);
+
+    var wide_cap: [PROMPT_BUF_SIZE + 4]u8 = undefined;
+    @memset(wide_cap[0 .. PROMPT_BUF_SIZE - 2], 'a');
+    @memcpy(wide_cap[PROMPT_BUF_SIZE - 2 .. PROMPT_BUF_SIZE + 1], "中");
+    wide_cap[PROMPT_BUF_SIZE + 1] = 'Z';
+    const p10 = expandPS1(std.testing.allocator, wide_cap[0 .. PROMPT_BUF_SIZE + 2], &buf);
+    try std.testing.expectEqual(@as(usize, PROMPT_BUF_SIZE - 2), p10.slice.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(p10.slice));
 }

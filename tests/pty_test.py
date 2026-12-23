@@ -1298,6 +1298,80 @@ def _(sh):
         small.close()
         sh.vt = None
 
+
+@test("multi-line PS1 redraws in place without scrolling down per keystroke")
+def _(sh):
+    # Issue #49: TermView.render seeded row=0 and expandPS1 summed all lines,
+    # so every keystroke reprinted a multi-line PS1 on a new row below.
+    sh.close()
+    small = Shell(env_extra={"PS1": r"line1\n> "}, cols=80, rows=12)
+    try:
+        small.read()
+        for ch in ("a", "b", "c"):
+            small.send(ch)
+            small.read(quiet_for=0.1, timeout=1.0)
+        screen = small.vt.visible_text()
+        assert screen.count("line1") == 1, f"line1 duplicated:\n{screen}"
+        assert "> abc" in screen, f"missing '> abc':\n{screen}"
+
+        small.send("\x7f")
+        small.read(quiet_for=0.1, timeout=1.0)
+        screen = small.vt.visible_text()
+        assert screen.count("line1") == 1, f"line1 duplicated after backspace:\n{screen}"
+        assert "> ab" in screen and "> abc" not in screen, f"backspace wrong:\n{screen}"
+
+        small.send("\x15echo ok_49\r")
+        small.read(quiet_for=0.25, timeout=2.0)
+        rows = small.vt.screen()
+        assert any(r.strip() == "ok_49" for r in rows), f"command output missing:\n{small.vt.visible_text()}"
+    finally:
+        small.close()
+        sh.vt = None
+
+
+@test("multi-line UTF-8 ANSI PS1 (Starship-style) redraws in place even when line 1 wraps")
+def _(sh):
+    sh.close()
+    ps1 = (
+        "\n\x1b[1;37muser\x1b[0m:\x1b[1;36m~/ไทย\x1b[0m "
+        "\x1b[1;38;5;208m📦 v0.26.4\x1b[0m\n\x1b[1;32m❯\x1b[0m "
+    )
+    small = Shell(env_extra={"PS1": ps1}, cols=18, rows=12)
+    try:
+        small.read()
+        for ch in ("a", "b", "ก"):
+            small.send(ch)
+            small.read(quiet_for=0.1, timeout=1.0)
+        rows = small.vt.screen()
+        screen = small.vt.visible_text()
+        assert screen.count("user:") == 1, f"prompt duplicated:\n{screen}"
+        non_empty = [r for r in rows if r.strip()]
+        assert non_empty and "❯ abก" in non_empty[-1], f"expected '❯ abก' on final line:\n{screen}"
+    finally:
+        small.close()
+        sh.vt = None
+
+
+@test("emoji-sequence PS1 and tab in edit buffer stay aligned on redraw")
+def _(sh):
+    sh.close()
+    small = Shell(env_extra={"PS1": "🇹🇭 👍🏽 ❤️> "}, cols=40, rows=10)
+    try:
+        small.read()
+        small.send("echo\x1b[200~\t\x1b[201~xy")
+        small.read(quiet_for=0.2, timeout=1.5)
+        small.send("\x7f")
+        small.read(quiet_for=0.15, timeout=1.0)
+        screen = small.vt.visible_text()
+        assert screen.count("🇹🇭") == 1, f"emoji PS1 duplicated:\n{screen}"
+        # "🇹🇭 👍🏽 ❤️> echo" = 2+1+2+1+2+2+4 = 14 cols, so \t stops at col 16 (2 spaces).
+        assert "echo  x" in screen and "echo  xy" not in screen, (
+            f"tab or backspace misaligned:\n{screen!r}"
+        )
+    finally:
+        small.close()
+        sh.vt = None
+
 # ---------------------------------------------------------------------------
 print("\nsession feats (agent armor async substrate)")
 # ---------------------------------------------------------------------------

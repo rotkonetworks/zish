@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const editor = @import("editor.zig");
+const unicode = @import("unicode.zig");
 
 pub const Mode = enum {
     normal,
@@ -1263,14 +1264,10 @@ pub const Vim = struct {
     }
 
     pub fn moveDown(self: *Self, buf: *editor.EditBuffer) void {
-        // get current column (count UTF-8 characters, not bytes)
-        var col: u16 = 0;
-        var i = buf.cursor;
-        while (i > 0 and buf.text[i - 1] != '\n') {
-            i -= 1;
-            // Only count lead bytes (skip continuation bytes)
-            if ((buf.text[i] & 0xC0) != 0x80) col += 1;
-        }
+        // get current display column
+        var line_start = buf.cursor;
+        while (line_start > 0 and buf.text[line_start - 1] != '\n') line_start -= 1;
+        const col: u16 = @intCast(@min(unicode.displayWidth(buf.text[line_start..buf.cursor]), std.math.maxInt(u16)));
 
         // set preferred column if not already set (first j/k in sequence)
         if (!self.preferred_col_set) {
@@ -1282,23 +1279,23 @@ pub const Vim = struct {
         buf.moveLineEnd();
         if (buf.cursor < buf.len and buf.text[buf.cursor] == '\n') {
             _ = buf.moveRight();
-            // move to preferred column (not current col)
-            var c: u16 = 0;
+            // move to preferred display column (not current col)
+            var c: usize = 0;
             while (c < self.preferred_col and buf.cursor < buf.len and buf.text[buf.cursor] != '\n') {
-                _ = buf.moveRight();
-                c += 1;
+                const cl = unicode.nextCluster(buf.slice(), buf.cursor);
+                if (cl.byte_len == 0) break;
+                if (c + cl.width > self.preferred_col and c > 0) break;
+                buf.cursor += @intCast(cl.byte_len);
+                c += cl.width;
             }
         }
     }
 
     pub fn moveUp(self: *Self, buf: *editor.EditBuffer) void {
-        // get current column (count UTF-8 characters, not bytes)
-        var col: u16 = 0;
-        var i = buf.cursor;
-        while (i > 0 and buf.text[i - 1] != '\n') {
-            i -= 1;
-            if ((buf.text[i] & 0xC0) != 0x80) col += 1;
-        }
+        // get current display column
+        var line_start = buf.cursor;
+        while (line_start > 0 and buf.text[line_start - 1] != '\n') line_start -= 1;
+        const col: u16 = @intCast(@min(unicode.displayWidth(buf.text[line_start..buf.cursor]), std.math.maxInt(u16)));
 
         // set preferred column if not already set
         if (!self.preferred_col_set) {
@@ -1307,14 +1304,17 @@ pub const Vim = struct {
         }
 
         // move to previous line
-        if (i > 0) {
-            buf.cursor = i - 1; // skip newline
+        if (line_start > 0) {
+            buf.cursor = line_start - 1; // skip newline
             buf.moveLineStart();
-            // move to preferred column
-            var c: u16 = 0;
+            // move to preferred display column
+            var c: usize = 0;
             while (c < self.preferred_col and buf.cursor < buf.len and buf.text[buf.cursor] != '\n') {
-                _ = buf.moveRight();
-                c += 1;
+                const cl = unicode.nextCluster(buf.slice(), buf.cursor);
+                if (cl.byte_len == 0) break;
+                if (c + cl.width > self.preferred_col and c > 0) break;
+                buf.cursor += @intCast(cl.byte_len);
+                c += cl.width;
             }
         }
     }
