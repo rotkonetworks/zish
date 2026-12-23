@@ -1365,20 +1365,48 @@ same_as_bash "mixed \$'\\x01' in var, echo, [[ ]] (#34)" 'v=x$'\''\x01\x02\x03\x
 same_as_bash "mixed \$'\\x01' through alias rewrite (#34)" 'shopt -s expand_aliases; alias e=printf
 e "%s" x$'\''\x01\x02\x03\x04\x05'\''y | od -An -tx1'
 
+UTF8_LOCALE=""
+for _loc in C.UTF-8 C.utf8 en_US.UTF-8 en_US.utf8 UTF-8; do
+    if [ "$(LC_ALL="$_loc" "$BASH_BIN" -c 's="ก"; echo ${#s}' 2>/dev/null)" = "1" ]; then
+        UTF8_LOCALE="$_loc"
+        break
+    fi
+done
+
+# Differential test against bash running in a UTF-8 locale. zish is always
+# UTF-8 regardless of LC_ALL, so $ZISH runs under the caller's environment
+# while $BASH_BIN uses $UTF8_LOCALE.
+same_as_bash_utf8() {
+    local name="$1" script="$2"
+    selected "$name" || { SKIP=$((SKIP + 1)); return; }
+    if [ ! -x "$BASH_BIN" ] || [ -z "$UTF8_LOCALE" ]; then SKIP=$((SKIP + 1)); return; fi
+
+    local got want gs ws
+    got=$(cd "$WORK" && timeout 10 "$ZISH" -c "$script" 2>/dev/null); gs=$?
+    want=$(cd "$WORK" && LC_ALL="$UTF8_LOCALE" timeout 10 "$BASH_BIN" -c "$script" 2>/dev/null); ws=$?
+
+    if [ "$got" = "$want" ] && [ "$gs" = "$ws" ]; then
+        report_pass "$name"
+        [ "$VERBOSE" = 1 ] && printf '        %s\n' "$(dim "$script")"
+    else
+        report_fail "$name" "$want (status $ws)" "$got (status $gs)" "bash($UTF8_LOCALE) differential: $script"
+    fi
+}
+
 # --- Unicode escapes: \uXXXX and \UXXXXXXXX ---
 # Single escape decoder in lexer.zig serves $'...', echo -e (fast path and
 # builtin), printf format strings, and printf %b. Invalid scalar values
 # (surrogates D800-DFFF and >U+10FFFF) stay literal (fail-closed RFC 3629),
 # which deliberately diverges from bash's legacy RFC 2279 / drop behavior.
-same_as_bash "unicode escape: \$'...' BMP and supplementary" \
+same_as_bash_utf8 "unicode escape: \$'...' BMP and supplementary" \
     'printf "%s|" $'\''\u0041'\'' $'\''\u41'\'' $'\''\u00e9'\'' $'\''\u0e01'\'' $'\''\u4e2d'\'' $'\''\U0001f980'\'' $'\''\U1f980'\'' $'\''\U0010ffff'\'' $'\''\u00411'\'' $'\''\U000000411'\'' $'\''\u0027'\'' $'\''\u0E01'\'' | od -An -tx1'
-same_as_bash "unicode escape: \$'...' missing hex stays literal" \
+same_as_bash_utf8 "unicode escape: \$'...' missing hex stays literal" \
     'printf "%s|" $'\''\uZ'\'' $'\''\u'\'' $'\''\UZ'\'' $'\''\U'\'' | od -An -tx1'
-same_as_bash "unicode escape: \$'...' mixed word sentinels" \
+same_as_bash_utf8 "unicode escape: \$'...' mixed word sentinels" \
     'a=NO; printf "%s|" x$'\''\u0024a'\''y x$'\''\u0001\u0004'\''y | od -An -tx1'
-same_as_bash "unicode escape: echo -e fast path" \
+same_as_bash_utf8 "unicode escape: echo -e fast path" \
     'echo -e '\''\u0041 \u41 \u00e9 \u0e01 \u4e2d \U0001f980 \U1f980 \u00411 \U000000411 \uZ \u \UZ \U'\''; echo -en '\''\u0000x'\'' | od -An -tx1'
-same_as_bash "unicode escape: echo -e builtin via variable" \
+same_as_bash_utf8 "unicode escape: echo -e builtin via variable" \
     'x=pre; echo -e "${x}\u0e01\U0001f980\u41\u00411\uZ"; echo -en "${x}\u0000y" | od -An -tx1'
 # 15*256 + 15 spaces + 239 = 4094 bytes before \u0e01, so the 3-byte UTF-8
 # sequence crosses the 4096-byte out_buf limit in evaluateEchoBuiltinFast.
@@ -1388,11 +1416,11 @@ UE_4K_ARGS=""
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
     UE_4K_ARGS="$UE_4K_ARGS $UE_A256"
 done
-same_as_bash "unicode escape: echo -e fast-path 4 KiB overflow" \
+same_as_bash_utf8 "unicode escape: echo -e fast-path 4 KiB overflow" \
     "f=ue4k.\$\$; echo -en$UE_4K_ARGS '${UE_A239}\\u0e01' > \"\$f\"; wc -c < \"\$f\"; tail -c 4 \"\$f\" | od -An -tx1; rm -f \"\$f\""
-same_as_bash "unicode escape: printf format and -v" \
+same_as_bash_utf8 "unicode escape: printf format and -v" \
     'printf '\''\u0041|\u41|\u0e01|\u4e2d|\U0001f980|\u00411|\U000000411|\uZ|\U\n'\''; printf '\''\u0000x'\'' | od -An -tx1; printf -v v '\''\u0e01\U0001f980'\''; printf '\''%s\n'\'' "$v"'
-same_as_bash "unicode escape: printf %b" \
+same_as_bash_utf8 "unicode escape: printf %b" \
     'printf '\''%b'\'' '\''\u0041|\u41|\u0e01|\U0001f980|\u00411|\uZ|\U\n'\''; printf '\''%b'\'' '\''\u0000x'\'' | od -An -tx1; printf '\''%b'\'' '\''\u0e01\cignored'\'''
 expect "unicode escape: surrogates and >U+10FFFF stay literal" \
 '\uD800|\uDFFF|\U00110000|\UFFFFFFFF
