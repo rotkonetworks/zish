@@ -37,17 +37,16 @@ const Snapshot = struct {
 };
 
 /// Byte length of the UTF-8 sequence starting at `pos`. Returns 0 at end of
-/// slice and 1 for any invalid lead byte or truncated/malformed sequence so
-/// callers always make forward progress and never swallow following bytes.
+/// slice and 1 for any invalid, truncated, overlong, surrogate, or out-of-range
+/// sequence (strict RFC 3629) so callers always make forward progress and never
+/// swallow following bytes.
 pub fn utf8CharLen(text: []const u8, pos: usize) usize {
     if (pos >= text.len) return 0;
     const b0 = text[pos];
     if (b0 < 0x80) return 1;
     const expected: usize = std.unicode.utf8ByteSequenceLength(b0) catch return 1;
     if (pos + expected > text.len) return 1;
-    for (text[pos + 1 .. pos + expected]) |b| {
-        if ((b & 0xC0) != 0x80) return 1;
-    }
+    _ = std.unicode.utf8Decode(text[pos .. pos + expected]) catch return 1;
     return expected;
 }
 
@@ -84,7 +83,13 @@ pub fn utf8FloorBoundary(text: []const u8, idx: usize) usize {
         i -= 1;
         steps += 1;
     }
-    if (i < clamped and i + utf8CharLen(text, i) > clamped) return i;
+    if (i < clamped) {
+        if (i + utf8CharLen(text, i) > clamped) return i;
+        if (text[i] >= 0xC2 and text[i] <= 0xF4) {
+            const expected: usize = std.unicode.utf8ByteSequenceLength(text[i]) catch return clamped;
+            if (i + expected > clamped and i + expected > text.len) return i;
+        }
+    }
     return clamped;
 }
 
@@ -184,12 +189,21 @@ pub const EditBuffer = struct {
     }
 
     pub fn insertSlice(self: *Self, chars: []const u8) usize {
-        var inserted: usize = 0;
-        for (chars) |c| {
-            if (!self.insert(c)) break;
-            inserted += 1;
+        const avail: usize = (LINE_BUF_SIZE - 1) -| self.len;
+        if (avail == 0 or chars.len == 0) return 0;
+        const take = if (chars.len > avail) utf8FloorBoundary(chars, avail) else chars.len;
+        if (take == 0) return 0;
+        if (self.cursor < self.len) {
+            std.mem.copyBackwards(
+                u8,
+                self.text[self.cursor + take .. self.len + take],
+                self.text[self.cursor .. self.len],
+            );
         }
-        return inserted;
+        @memcpy(self.text[self.cursor .. self.cursor + take], chars[0..take]);
+        self.len += @intCast(take);
+        self.cursor += @intCast(take);
+        return take;
     }
 
     pub fn deleteByteRange(self: *Self, start: u16, end: u16) bool {
@@ -1004,7 +1018,7 @@ test "utf8 boundary helpers handle valid and malformed sequences" {
     try std.testing.expectEqual(@as(usize, 6), utf8FloorBoundary(sample, 9));
     try std.testing.expectEqual(@as(usize, 4), utf8CodepointCount(sample));
 
-    // Malformed / truncated inputs always advance by 1 byte without swallowing neighbors.
+    // Malformed / truncated / overlong / surrogate / out-of-range inputs advance by 1 byte.
     const bad = "\x80\xFF\xE0a\xE0\xB8";
     try std.testing.expectEqual(@as(usize, 1), utf8CharLen(bad, 0)); // stray continuation
     try std.testing.expectEqual(@as(usize, 1), utf8CharLen(bad, 1)); // invalid lead 0xFF
@@ -1013,6 +1027,12 @@ test "utf8 boundary helpers handle valid and malformed sequences" {
     try std.testing.expectEqual(@as(usize, 6), utf8CodepointCount(bad));
     try std.testing.expectEqual(@as(usize, 0), utf8PrevChar("\x80\x80", 1));
     try std.testing.expectEqual(@as(usize, 1), utf8PrevChar("\x80\x80", 2));
+
+    // Strict RFC 3629 rejection: overlong, surrogate, >U+10FFFF.
+    try std.testing.expectEqual(@as(usize, 1), utf8CharLen("\xC0\x80", 0));
+    try std.testing.expectEqual(@as(usize, 1), utf8CharLen("\xED\xA0\x80", 0));
+    try std.testing.expectEqual(@as(usize, 1), utf8CharLen("\xF4\x90\x80\x80", 0));
+    try std.testing.expectEqual(@as(usize, 1), utf8FloorBoundary("a\xE0\xB8", 2));
 }
 
 test "EditBuffer deleteByteRange, transposeChars, and UTF-8 set truncation" {
@@ -1041,5 +1061,16 @@ test "EditBuffer deleteByteRange, transposeChars, and UTF-8 set truncation" {
     @memcpy(big[LINE_BUF_SIZE - 2 .. LINE_BUF_SIZE + 1], "ก");
     buf.set(&big);
     try std.testing.expectEqual(@as(u16, LINE_BUF_SIZE - 2), buf.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(buf.slice()));
+
+    // insertSlice near the buffer cap never splits a multibyte sequence.
+    var fill: [LINE_BUF_SIZE - 2]u8 = undefined;
+    @memset(&fill, 'x');
+    buf.set(&fill);
+    buf.cursor = buf.len;
+    try std.testing.expectEqual(@as(usize, 0), buf.insertSlice("ก"));
+    try std.testing.expectEqual(@as(u16, LINE_BUF_SIZE - 2), buf.len);
+    try std.testing.expectEqual(@as(usize, 1), buf.insertSlice("xก"));
+    try std.testing.expectEqual(@as(u16, LINE_BUF_SIZE - 1), buf.len);
     try std.testing.expect(std.unicode.utf8ValidateSlice(buf.slice()));
 }

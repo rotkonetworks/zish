@@ -3191,7 +3191,7 @@ pub fn acceptGhostChar(self: *Shell) bool {
     const ghost = self.ghost.buf[0..self.ghost.len];
     const char_len = editor.utf8CharLen(ghost, 0);
     if (char_len == 0) return false;
-    _ = self.edit_buf.insertSlice(ghost[0..char_len]);
+    if (self.edit_buf.insertSlice(ghost[0..char_len]) != char_len) return false;
     // shift ghost left by one UTF-8 character
     std.mem.copyForwards(u8, self.ghost.buf[0 .. self.ghost.len - char_len], self.ghost.buf[char_len..self.ghost.len]);
     self.ghost.len -= char_len;
@@ -3218,13 +3218,14 @@ pub fn acceptGhostWord(self: *Shell) bool {
 
     if (i == 0) return false;
 
-    // insert the word
-    _ = self.edit_buf.insertSlice(ghost[0..i]);
+    // insert the word (floor-truncated if near buffer cap)
+    const inserted = self.edit_buf.insertSlice(ghost[0..i]);
+    if (inserted == 0) return false;
 
-    // shift remaining ghost text
-    const remaining = self.ghost.len - i;
+    // shift remaining ghost text by bytes actually inserted
+    const remaining = self.ghost.len - inserted;
     if (remaining > 0) {
-        std.mem.copyForwards(u8, &self.ghost.buf, self.ghost.buf[i..self.ghost.len]);
+        std.mem.copyForwards(u8, &self.ghost.buf, self.ghost.buf[inserted..self.ghost.len]);
     }
     self.ghost.len = remaining;
 

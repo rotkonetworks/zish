@@ -282,6 +282,7 @@ search_mode: bool = false,
 in_prompt_command: bool = false, // re-entrancy guard for $PROMPT_COMMAND
 search_buffer: []u8,
 search_len: usize = 0,
+drop_utf8_cont: u8 = 0, // trailing continuation bytes to drop after a rejected lead at buffer cap
 // which match to show (0 = most recent); Ctrl+R steps to older matches
 search_index: usize = 0,
 // paste mode (bracketed paste)

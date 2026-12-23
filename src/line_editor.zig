@@ -136,7 +136,20 @@ pub fn handleAction(self: *Shell, action: Action) !void {
             // exit completion mode when typing
             completion_mod.exitCompletionMode(self);
 
+            if (self.drop_utf8_cont > 0 and (char & 0xC0) == 0x80) {
+                self.drop_utf8_cont -= 1;
+                return;
+            }
+            self.drop_utf8_cont = 0;
+
             if (self.search_mode) {
+                if (char >= 0xC2 and char <= 0xF4) {
+                    const need = std.unicode.utf8ByteSequenceLength(char) catch 1;
+                    if (self.search_len + need > self.search_buffer.len) {
+                        self.drop_utf8_cont = @intCast(need - 1);
+                        return;
+                    }
+                }
                 // Add to search buffer and show live results
                 if (self.search_len < self.search_buffer.len) {
                     self.search_buffer[self.search_len] = char;
@@ -151,6 +164,14 @@ pub fn handleAction(self: *Shell, action: Action) !void {
                     return; // don't insert, don't redraw
                 }
                 self.completion.skip_next_slash = false; // clear for any other char
+
+                if (char >= 0xC2 and char <= 0xF4) {
+                    const need = std.unicode.utf8ByteSequenceLength(char) catch 1;
+                    if (self.edit_buf.len + need > editor.LINE_BUF_SIZE - 1) {
+                        self.drop_utf8_cont = @intCast(need - 1);
+                        return;
+                    }
+                }
 
                 // Use new edit_buf for insertion
                 if (!self.edit_buf.insert(char)) return;
@@ -503,6 +524,7 @@ pub fn handleAction(self: *Shell, action: Action) !void {
                         {
                             _ = self.edit_buf.moveLeft();
                         }
+                        self.clampCursorNormal();
                     }
                 },
             }

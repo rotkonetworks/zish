@@ -113,6 +113,11 @@ pub const Vim = struct {
         // target arrives here we still see it and route to executeOperator.
         if (self.awaiting_find) {
             self.awaiting_find = false;
+            if (key >= 0x80) {
+                self.pending_op = .none;
+                self.last_count = 0;
+                return .consumed;
+            }
             const kind = self.find_pending_kind;
             const count = self.find_pending_count;
             const result = computeFind(buf, kind, key, count, false) orelse {
@@ -1949,4 +1954,17 @@ test "vim visual vld/vly, r, ~, and t, respect UTF-8 boundaries" {
     _ = vi.handleKey(&buf, 't');
     _ = vi.handleKey(&buf, ',');
     try std.testing.expectEqual(@as(u16, 3), buf.cursor);
+
+    // Multibyte find-char target refuses non-ASCII lead byte instead of matching 0xE0.
+    buf.set("a ข ก");
+    buf.cursor = 0;
+    _ = vi.handleKey(&buf, 'd');
+    _ = vi.handleKey(&buf, 'f');
+    _ = vi.handleKey(&buf, 0xE0);
+    try std.testing.expectEqualStrings("a ข ก", buf.slice());
+    try std.testing.expectEqual(@as(u16, 0), buf.cursor);
+
+    _ = vi.handleKey(&buf, 'f');
+    _ = vi.handleKey(&buf, 0xE0);
+    try std.testing.expectEqual(@as(u16, 0), buf.cursor);
 }
