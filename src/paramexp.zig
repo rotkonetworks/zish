@@ -154,8 +154,9 @@ pub fn patternReplaceAnchored(allocator: std.mem.Allocator, str: []const u8, pat
 }
 
 /// Length in bytes of the UTF-8 character starting at `s[pos]`.
-/// Valid RFC 3629 sequences return 1..4; invalid, truncated, overlong, or
-/// surrogate lead bytes return 1 (matching bash's per-byte UTF-8 mbrlen).
+/// Valid RFC 3629 sequences return 1..4; invalid, truncated, overlong,
+/// surrogate, or >U+10FFFF lead bytes return 1 (strict RFC 3629; note bash
+/// still decodes 4-byte >U+10FFFF sequences as a single character).
 pub fn utf8CharLenAt(s: []const u8, pos: usize) usize {
     if (pos >= s.len) return 0;
     if (s[pos] < 0x80) return 1;

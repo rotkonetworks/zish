@@ -572,9 +572,10 @@ fn printfParseSpec(fmt: []const u8) PrintfSpec {
 }
 
 /// Decode a printf numeric character constant (`'c` or `"c`). Returns the
-/// Unicode scalar value for a valid UTF-8 character, 0 for a bare quote, or
-/// the first raw byte for an invalid/truncated/overlong/surrogate sequence
-/// (matching bash). Must be called on the untrimmed argument: leading space
+/// Unicode scalar value for a valid RFC 3629 UTF-8 character, 0 for a bare
+/// quote, or the first raw byte for an invalid, truncated, overlong, surrogate,
+/// or >U+10FFFF sequence (note: bash still decodes 4-byte >U+10FFFF sequences
+/// in some contexts). Must be called on the untrimmed argument: leading space
 /// disables character-constant syntax in bash.
 fn printfCharConst(arg: []const u8) ?u21 {
     if (arg.len == 0 or (arg[0] != '\'' and arg[0] != '"')) return null;
@@ -946,6 +947,10 @@ fn readUtf8Char(fd: compat.posix.fd_t, timeout_secs: ?u32, timeout_ms: i32, out:
     if (b[0] == '\n') return .{ .len = 0, .hit_delim = true };
     out[0] = b[0];
     if (b[0] < 0x80) return .{ .len = 1, .hit_delim = false };
+    // Reject illegal UTF-8 lead bytes (continuation bytes, C0/C1 overlong
+    // leads, and F5..FF) immediately without reading a second byte so
+    // `read -n 1` matches bash and never over-consumes `\xc0\x80`.
+    if (b[0] < 0xC2 or b[0] > 0xF4) return .{ .len = 1, .hit_delim = false };
     const expected = std.unicode.utf8ByteSequenceLength(b[0]) catch return .{ .len = 1, .hit_delim = false };
     var len: usize = 1;
     while (len < expected) {
