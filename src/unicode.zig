@@ -385,7 +385,7 @@ const zero_width_ranges = [_]WidthRange{
     .{ .start = 0x2CEF, .end = 0x2CF1, .width = 0 },
     .{ .start = 0x2D7F, .end = 0x2D7F, .width = 0 },
     .{ .start = 0x2DE0, .end = 0x2DFF, .width = 0 },
-    .{ .start = 0x302A, .end = 0x302D, .width = 0 },
+    .{ .start = 0x302A, .end = 0x302F, .width = 0 },
     .{ .start = 0x3099, .end = 0x309A, .width = 0 },
     .{ .start = 0xA66F, .end = 0xA672, .width = 0 },
     .{ .start = 0xA674, .end = 0xA67D, .width = 0 },
@@ -712,10 +712,11 @@ pub fn codepointWidth(text: []const u8, pos: usize, clen: usize) u2 {
     return charWidth(cp);
 }
 
-// Default-text symbols that promote to width-2 emoji presentation when followed
-// by VS16 (U+FE0F), a skin-tone modifier, or a ZWJ sequence.
-fn isTextEmojiBase(cp: u21) bool {
-    return (cp >= 0x203C and cp <= 0x2049) or
+// Symbols that participate in emoji presentation, skin-tone, or ZWJ sequences.
+fn isEmojiBase(cp: u21) bool {
+    return cp == 0x00A9 or
+        cp == 0x00AE or
+        (cp >= 0x203C and cp <= 0x2049) or
         (cp >= 0x2122 and cp <= 0x21AA) or
         (cp >= 0x231A and cp <= 0x23FA) or
         cp == 0x24C2 or
@@ -808,26 +809,46 @@ pub fn nextCluster(text: []const u8, pos: usize) Cluster {
     }
 
     // Consume combining marks, VS15/VS16, skin-tone modifiers, tag chars, and ZWJ sequences.
+    const emoji_base = isEmojiBase(cp);
     while (end < text.len and text[end] >= 0x80) {
         const nlen = utf8CharLen(text, end);
         if (nlen == 1) break;
         const ncp = std.unicode.utf8Decode(text[end .. end + nlen]) catch break;
         if (ncp == 0xFE0F) {
-            if (w == 1 and isTextEmojiBase(cp)) w = 2;
+            if (w == 1 and emoji_base) w = 2;
             end += nlen;
         } else if (ncp == 0xFE0E) {
             end += nlen;
         } else if (isSkinToneModifier(ncp)) {
-            if (w == 1 and isTextEmojiBase(cp)) w = 2;
+            if (!emoji_base) break;
+            if (w == 1) w = 2;
             end += nlen;
         } else if (ncp == 0x200D) {
+            if (!emoji_base) {
+                // Non-emoji scripts (e.g. Indic/Thai): treat ZWJ as a zero-width
+                // mark without merging the following base character.
+                end += nlen;
+                continue;
+            }
             const after_zwj = end + nlen;
-            if (after_zwj >= text.len or text[after_zwj] < 0x80) break;
+            if (after_zwj >= text.len or text[after_zwj] < 0x80) {
+                end += nlen;
+                break;
+            }
             const alen = utf8CharLen(text, after_zwj);
-            if (alen == 1) break;
-            const acp = std.unicode.utf8Decode(text[after_zwj .. after_zwj + alen]) catch break;
-            if (charWidth(acp) == 0) break;
-            if (w == 1 and isTextEmojiBase(cp)) w = 2;
+            if (alen == 1) {
+                end += nlen;
+                break;
+            }
+            const acp = std.unicode.utf8Decode(text[after_zwj .. after_zwj + alen]) catch {
+                end += nlen;
+                break;
+            };
+            if (charWidth(acp) == 0 or !isEmojiBase(acp)) {
+                end += nlen;
+                break;
+            }
+            if (w == 1) w = 2;
             end = after_zwj + alen;
         } else if ((ncp >= 0xE0020 and ncp <= 0xE007F) or charWidth(ncp) == 0) {
             end += nlen;
@@ -1129,6 +1150,16 @@ test "displayWidth, visibleWidthAnsi, and truncation helpers" {
     try std.testing.expectEqual(@as(usize, 2), displayWidth("1️⃣"));
     try std.testing.expectEqual(@as(usize, 2), displayWidth("☝🏽"));
     try std.testing.expectEqual(@as(usize, 1), displayWidth("กี้"));
+
+    // Hangul tone marks U+302E/U+302F are zero-width combining marks.
+    try std.testing.expectEqual(@as(u2, 0), charWidth(0x302E));
+    try std.testing.expectEqual(@as(u2, 0), charWidth(0x302F));
+
+    // ZWJ and skin-tone modifiers join only emoji bases, not Thai/Indic letters.
+    try std.testing.expectEqual(@as(usize, 2), displayWidth("ก\u{200d}ข"));
+    try std.testing.expectEqual(@as(usize, 3), displayWidth("ก🏽"));
+    try std.testing.expectEqual(@as(usize, 3), displayWidth("👍\u{200d}ก"));
+    try std.testing.expectEqual(@as(usize, 2), displayWidth("🏴‍☠️"));
 
     // truncatePrefix keeps emoji/combining clusters intact and drops orphan leading marks.
     try std.testing.expectEqual(@as(usize, 0), truncatePrefix("👍🏽", 1).byte_len);
