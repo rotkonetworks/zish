@@ -457,6 +457,7 @@ fn printCaps(init: std.process.Init) void {
     var o: std.ArrayListUnmanaged(u8) = .empty;
     defer o.deinit(alloc);
     for (ALL) |l| {
+        if (l == .python and pythonDisabled(init)) continue;
         const sp = spec(l);
         if (!onPath(init, sp.bin)) continue;
         if (o.items.len > 0) o.appendSlice(alloc, ", ") catch {};
@@ -488,6 +489,11 @@ pub fn main(init: std.process.Init) u8 {
     // stdout like every other CLI, so restore the default before doing anything.
     feat.restoreSigpipe();
     return run(init);
+}
+
+fn pythonDisabled(init: std.process.Init) bool {
+    const v = feat.env(init.arena.allocator(), init.io, "ZISH_NO_PYTHON") orelse return false;
+    return std.mem.eql(u8, v, "1") or std.ascii.eqlIgnoreCase(v, "true");
 }
 
 fn run(init: std.process.Init) u8 {
@@ -536,6 +542,10 @@ fn run(init: std.process.Init) u8 {
             out(std.fmt.bufPrint(&b, "verify: proof hole — contains `{s}`; a proof that admits its goal is not a proof.\n", .{tok}) catch "verify: proof hole\n");
             return 1;
         }
+    }
+    if (l == .python and pythonDisabled(init)) {
+        warn("verify: python checker disabled by ZISH_NO_PYTHON=1\n");
+        return 4;
     }
     if (!onPath(init, spec(l).bin)) {
         var b: [256]u8 = undefined;
