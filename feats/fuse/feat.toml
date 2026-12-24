@@ -1,0 +1,7 @@
+name = "fuse"
+tier = "standard"
+version = "0.1.0"
+help = "deterministic ensemble fusion & conflict gate (norm/topq/conflict/score with strict fallback)"
+bin = "fuse"
+usage = "fuse norm <csv> | fuse topq <csv> [--q 0.01] | fuse conflict <csv> --dm X [--dp X --dr X --tau 0.5] | fuse score <action> <csv> [--weights csv --map-topq X --alpha 0.2 --fallback mean]"
+summary = "post-training ensemble score fusion and conflict gate"
