@@ -19,8 +19,8 @@ const alloc = std.heap.page_allocator;
 const MAX_IN = 4 * 1024 * 1024;
 
 // --- languages this feat knows a compile/check command for ------------------
-const Lang = enum { zig, rust, python, go, c, cpp, ts, js, bash, lean, coq, kani };
-const ALL = [_]Lang{ .zig, .rust, .python, .go, .c, .cpp, .ts, .js, .bash, .lean, .coq, .kani };
+const Lang = enum { zig, rust, go, c, cpp, ts, js, bash, lean, coq, kani };
+const ALL = [_]Lang{ .zig, .rust, .go, .c, .cpp, .ts, .js, .bash, .lean, .coq, .kani };
 
 /// Proof oracles differ from compilers: they attest a theorem is proved, so they
 /// (a) get a longer default timeout and (b) must reject proof holes — a Lean
@@ -39,7 +39,6 @@ fn spec(l: Lang) Spec {
     return switch (l) {
         .zig => .{ .name = "zig", .tags = &.{"zig"}, .ext = "zig", .bin = "zig" },
         .rust => .{ .name = "rust", .tags = &.{ "rust", "rs" }, .ext = "rs", .bin = "rustc" },
-        .python => .{ .name = "python", .tags = &.{ "python", "py" }, .ext = "py", .bin = "python3" },
         .go => .{ .name = "go", .tags = &.{ "go", "golang" }, .ext = "go", .bin = "gofmt" },
         .c => .{ .name = "c", .tags = &.{"c"}, .ext = "c", .bin = "cc" },
         .cpp => .{ .name = "c++", .tags = &.{ "cpp", "c++", "cxx" }, .ext = "cpp", .bin = "c++" },
@@ -252,7 +251,6 @@ fn check(init: std.process.Init, l: Lang, code: []const u8) u8 {
     const res: ?Run = switch (l) {
         .zig => runChecker(init, &.{ "zig", "ast-check", path }, t),
         .rust => runChecker(init, &.{ "rustc", "--edition", "2021", "--crate-type", "lib", "--emit=metadata", "-o", rmeta, path }, t),
-        .python => runChecker(init, &.{ "python3", "-m", "py_compile", path }, t),
         .go => runChecker(init, &.{ "gofmt", "-e", path }, t),
         .c => runChecker(init, &.{ "cc", "-fsyntax-only", path }, t),
         .cpp => runChecker(init, &.{ "c++", "-fsyntax-only", path }, t),
@@ -457,7 +455,6 @@ fn printCaps(init: std.process.Init) void {
     var o: std.ArrayListUnmanaged(u8) = .empty;
     defer o.deinit(alloc);
     for (ALL) |l| {
-        if (l == .python and pythonDisabled(init)) continue;
         const sp = spec(l);
         if (!onPath(init, sp.bin)) continue;
         if (o.items.len > 0) o.appendSlice(alloc, ", ") catch {};
@@ -478,7 +475,7 @@ fn usage() void {
         \\  verify <lang> < code   check stdin; exit 0 ok / 1 fail / 3 unknown / 4 no checker
         \\  verify lake <dir>      `lake build` a Lean 4 project; its own *.lean (not .lake/)
         \\                         must be hole-free; exit 0 built / 1 hole|fail / 2 no lakefile / 4 no lake
-        \\  compilers: zig rust python go c c++ ts js bash
+        \\  compilers: zig rust go c c++ ts js bash
         \\  proof oracles: lean coq kani   (reject `sorry`/`admit` holes; longer timeout)
         \\
     );
@@ -489,11 +486,6 @@ pub fn main(init: std.process.Init) u8 {
     // stdout like every other CLI, so restore the default before doing anything.
     feat.restoreSigpipe();
     return run(init);
-}
-
-fn pythonDisabled(init: std.process.Init) bool {
-    const v = feat.env(init.arena.allocator(), init.io, "ZISH_NO_PYTHON") orelse return false;
-    return std.mem.eql(u8, v, "1") or std.ascii.eqlIgnoreCase(v, "true");
 }
 
 fn run(init: std.process.Init) u8 {
@@ -542,10 +534,6 @@ fn run(init: std.process.Init) u8 {
             out(std.fmt.bufPrint(&b, "verify: proof hole — contains `{s}`; a proof that admits its goal is not a proof.\n", .{tok}) catch "verify: proof hole\n");
             return 1;
         }
-    }
-    if (l == .python and pythonDisabled(init)) {
-        warn("verify: python checker disabled by ZISH_NO_PYTHON=1\n");
-        return 4;
     }
     if (!onPath(init, spec(l).bin)) {
         var b: [256]u8 = undefined;
