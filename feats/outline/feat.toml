@@ -1,0 +1,7 @@
+name = "outline"
+tier = "standard"
+version = "0.1.0"
+help = "emit terse line\tkind\tsig symbol index for zig/rust/ts/js/go/c files"
+bin = "outline"
+usage = "outline <file> [file...]"
+summary = "zero-daemon symbol outline (line, kind, signature)"

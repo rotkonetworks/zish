@@ -1,0 +1,7 @@
+name = "spill"
+tier = "standard"
+version = "0.1.0"
+help = "cap stdin to head+tail bytes, spill full output to temp file, print pk slice hint"
+bin = "spill"
+usage = "spill [--cap BYTES]"
+summary = "lossless head+tail cap with temp spill pointer"

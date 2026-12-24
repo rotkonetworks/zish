@@ -1,0 +1,7 @@
+name = "digest"
+tier = "standard"
+version = "0.1.0"
+help = "content-addressed immutable blob store for bus --ref pointers (sha256)"
+bin = "digest"
+usage = "digest put [file|-]  |  digest get <sha256>  |  digest has <sha256>"
+summary = "immutable sha256 artifact store for bus"
