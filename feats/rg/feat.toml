@@ -1,0 +1,7 @@
+name = "rg"
+tier = "standard"
+version = "0.1.0"
+help = "terse literal line search (path:line:text), skipping .git/target/node_modules"
+bin = "rg"
+usage = "rg PATTERN [DIR|FILE] [--ext EXT] [-i] [--max N]"
+summary = "terse zero-dep literal grep (skips build dirs)"
