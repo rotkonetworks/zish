@@ -1,0 +1,7 @@
+name = "mem"
+tier = "standard"
+version = "0.1.0"
+help = "bounded fail-loud scoped memory (~/.zish/memory/USER.md read-only, ensembles/<id>/MEMORY.md)"
+bin = "mem"
+usage = "mem get <user|id>  |  mem put <id> < text  |  mem info <user|id>"
+summary = "single-writer bounded ensemble memory"
