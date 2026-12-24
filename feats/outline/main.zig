@@ -7,6 +7,7 @@ const feat = @import("lib/feat.zig");
 const MAX_FILE = 4 * 1024 * 1024;
 
 fn classifyLine(raw: []const u8) ?struct { kind: []const u8, sig: []const u8 } {
+    const indented = raw.len > 0 and (raw[0] == ' ' or raw[0] == '\t');
     const line = std.mem.trimStart(u8, raw, " \t");
     if (line.len == 0 or std.mem.startsWith(u8, line, "//") or std.mem.startsWith(u8, line, "/*")) {
         return null;
@@ -35,6 +36,7 @@ fn classifyLine(raw: []const u8) ?struct { kind: []const u8, sig: []const u8 } {
         .{ .prefix = "type ", .kind = "type" },
     };
     for (rules) |r| {
+        if (indented and std.mem.eql(u8, r.kind, "const")) continue;
         if (std.mem.startsWith(u8, line, r.prefix)) {
             const sig = std.mem.trimEnd(u8, line, " \t\r{");
             const capped = if (sig.len > 120) sig[0..120] else sig;
