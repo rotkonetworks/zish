@@ -1,0 +1,7 @@
+name = "fq"
+tier = "standard"
+version = "0.1.0"
+help = "fast file query: list files matching optional extension/substring, skipping .git/target/node_modules"
+bin = "fq"
+usage = "fq [DIR] [--ext EXT] [--match SUBSTR] [--max N]"
+summary = "terse repo file finder (skips build dirs)"
