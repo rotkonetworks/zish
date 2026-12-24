@@ -35,6 +35,9 @@ const MAX_TEXT = 8 * 1024;
 /// Cap on reading one stored message.
 const MAX_RECORD = MAX_TEXT * 4;
 
+/// Default fleet hop-count breaker so two ensembles cannot ping-pong forever.
+const DEFAULT_MAX_HOP: u32 = 16;
+
 /// How long `--follow` waits between polls.
 const POLL_NS: u64 = 200 * 1000 * 1000;
 
@@ -147,6 +150,9 @@ fn cmdPub(arena: std.mem.Allocator, io: std.Io, args: []const []const u8) u8 {
     var channel: ?[]const u8 = null;
     var from: ?[]const u8 = null;
     var thread: ?[]const u8 = null;
+    var hop: ?u32 = null;
+    var max_hop: u32 = DEFAULT_MAX_HOP;
+    var refs: std.ArrayListUnmanaged([]const u8) = .empty;
     var text: std.ArrayListUnmanaged(u8) = .empty;
 
     var i: usize = 0;
@@ -168,6 +174,30 @@ fn cmdPub(arena: std.mem.Allocator, io: std.Io, args: []const []const u8) u8 {
             }
             continue;
         }
+        if (std.mem.eql(u8, a, "--hop")) {
+            i += 1;
+            if (i >= args.len) return feat.EXIT_USAGE;
+            hop = std.fmt.parseInt(u32, args[i], 10) catch {
+                _ = feat.err(io, "bus: invalid --hop integer\n");
+                return feat.EXIT_USAGE;
+            };
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--max-hop")) {
+            i += 1;
+            if (i >= args.len) return feat.EXIT_USAGE;
+            max_hop = std.fmt.parseInt(u32, args[i], 10) catch {
+                _ = feat.err(io, "bus: invalid --max-hop integer\n");
+                return feat.EXIT_USAGE;
+            };
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--ref")) {
+            i += 1;
+            if (i >= args.len) return feat.EXIT_USAGE;
+            refs.append(arena, args[i]) catch return writesFail(io, "append ref");
+            continue;
+        }
         if (channel == null) {
             channel = a;
             continue;
@@ -180,7 +210,7 @@ fn cmdPub(arena: std.mem.Allocator, io: std.Io, args: []const []const u8) u8 {
     }
 
     const chan = channel orelse {
-        _ = feat.err(io, "bus: usage: bus pub <channel> [--from LABEL] [--thread ID] [text...]\n");
+        _ = feat.err(io, "bus: usage: bus pub <channel> [--from LABEL] [--thread ID] [--hop N] [--max-hop N] [--ref PATH] [text...]\n");
         return feat.EXIT_USAGE;
     };
     if (from) |f| {
@@ -202,6 +232,12 @@ fn cmdPub(arena: std.mem.Allocator, io: std.Io, args: []const []const u8) u8 {
             return feat.EXIT_USAGE;
         }
         text.appendSlice(arena, trimmed) catch return writesFail(io, "append");
+    }
+    if (hop) |h| {
+        if (h >= max_hop) {
+            _ = feat.eprint(io, "bus: hop limit exceeded ({d} >= {d})\n", .{ h, max_hop });
+            return feat.EXIT_FAIL;
+        }
     }
     if (text.items.len > MAX_TEXT) {
         _ = feat.eprint(io, "bus: message too long ({d} > {d} bytes)\n", .{ text.items.len, MAX_TEXT });
@@ -236,7 +272,32 @@ fn cmdPub(arena: std.mem.Allocator, io: std.Io, args: []const []const u8) u8 {
         rec.appendSlice(arena, "\",\"thread\":\"") catch return writesFail(io, "build record");
         feat.jsonEscape(&rec, arena, t) catch return writesFail(io, "build record");
     }
-    rec.appendSlice(arena, "\",\"text\":\"") catch return writesFail(io, "build record");
+    if (hop) |h| {
+        rec.appendSlice(arena, "\",\"hop\":") catch return writesFail(io, "build record");
+        rec.appendSlice(arena, std.fmt.bufPrint(&nb, "{d}", .{h}) catch return writesFail(io, "build record")) catch return writesFail(io, "build record");
+        if (refs.items.len > 0) {
+            rec.appendSlice(arena, ",\"refs\":[") catch return writesFail(io, "build record");
+            for (refs.items, 0..) |r, idx| {
+                if (idx > 0) rec.append(arena, ',') catch return writesFail(io, "build record");
+                rec.append(arena, '"') catch return writesFail(io, "build record");
+                feat.jsonEscape(&rec, arena, r) catch return writesFail(io, "build record");
+                rec.append(arena, '"') catch return writesFail(io, "build record");
+            }
+            rec.append(arena, ']') catch return writesFail(io, "build record");
+        }
+        rec.appendSlice(arena, ",\"text\":\"") catch return writesFail(io, "build record");
+    } else if (refs.items.len > 0) {
+        rec.appendSlice(arena, "\",\"refs\":[") catch return writesFail(io, "build record");
+        for (refs.items, 0..) |r, idx| {
+            if (idx > 0) rec.append(arena, ',') catch return writesFail(io, "build record");
+            rec.append(arena, '"') catch return writesFail(io, "build record");
+            feat.jsonEscape(&rec, arena, r) catch return writesFail(io, "build record");
+            rec.append(arena, '"') catch return writesFail(io, "build record");
+        }
+        rec.appendSlice(arena, "],\"text\":\"") catch return writesFail(io, "build record");
+    } else {
+        rec.appendSlice(arena, "\",\"text\":\"") catch return writesFail(io, "build record");
+    }
     feat.jsonEscape(&rec, arena, text.items) catch return writesFail(io, "build record");
     rec.appendSlice(arena, "\"}\n") catch return writesFail(io, "build record");
 
