@@ -37,21 +37,25 @@ pub fn parseOffsetExpr(input: []const u8, i: *usize) i64 {
 pub fn stripPrefix(str: []const u8, pattern: []const u8, greedy: bool) []const u8 {
     if (str.len == 0 or pattern.len == 0) return str;
 
-    // For greedy, try matching from longest to shortest
-    // For non-greedy, try matching from shortest to longest
+    // For greedy, try matching from longest to shortest on UTF-8 boundaries.
+    // For non-greedy, check 0-length first (so `${x#*}` returns `x`), then step up.
     if (greedy) {
         var match_len = str.len;
-        while (match_len > 0) : (match_len -= 1) {
+        while (true) {
             if (glob.matchGlob(pattern, str[0..match_len])) {
                 return str[match_len..];
             }
+            if (match_len == 0) break;
+            match_len = glob.prevUtf8Boundary(str, match_len);
         }
     } else {
-        var match_len: usize = 1;
-        while (match_len <= str.len) : (match_len += 1) {
+        var match_len: usize = 0;
+        while (true) {
             if (glob.matchGlob(pattern, str[0..match_len])) {
                 return str[match_len..];
             }
+            if (match_len >= str.len) break;
+            match_len += glob.decodeUtf8At(str, match_len).len;
         }
     }
     return str;
@@ -62,21 +66,25 @@ pub fn stripPrefix(str: []const u8, pattern: []const u8, greedy: bool) []const u
 pub fn stripSuffix(str: []const u8, pattern: []const u8, greedy: bool) []const u8 {
     if (str.len == 0 or pattern.len == 0) return str;
 
-    // For greedy, try matching from longest to shortest
-    // For non-greedy, try matching from shortest to longest
+    // For greedy, try matching from longest to shortest on UTF-8 boundaries.
+    // For non-greedy, check 0-length first (so `${x%*}` returns `x`), then step down.
     if (greedy) {
         var match_start: usize = 0;
-        while (match_start < str.len) : (match_start += 1) {
+        while (true) {
             if (glob.matchGlob(pattern, str[match_start..])) {
                 return str[0..match_start];
             }
+            if (match_start >= str.len) break;
+            match_start += glob.decodeUtf8At(str, match_start).len;
         }
     } else {
         var match_start = str.len;
-        while (match_start > 0) : (match_start -= 1) {
-            if (glob.matchGlob(pattern, str[match_start - 1 ..])) {
-                return str[0 .. match_start - 1];
+        while (true) {
+            if (glob.matchGlob(pattern, str[match_start..])) {
+                return str[0..match_start];
             }
+            if (match_start == 0) break;
+            match_start = glob.prevUtf8Boundary(str, match_start);
         }
     }
     return str;
@@ -94,25 +102,26 @@ pub fn patternReplace(allocator: std.mem.Allocator, str: []const u8, pattern: []
     var replaced = false;
 
     while (i < str.len) {
-        // Try to match pattern at this position
+        // Try to match pattern at this UTF-8 boundary.
         var matched = false;
         if (!replaced or replace_all) {
-            // Try each possible match length at this position
-            var match_len = str.len - i;
-            while (match_len > 0) : (match_len -= 1) {
-                if (glob.matchGlob(pattern, str[i .. i + match_len])) {
+            var match_end = str.len;
+            while (match_end > i) {
+                if (glob.matchGlob(pattern, str[i..match_end])) {
                     try result.appendSlice(allocator, replacement);
-                    i += match_len;
+                    i = match_end;
                     matched = true;
                     replaced = true;
                     break;
                 }
+                match_end = glob.prevUtf8Boundary(str, match_end);
             }
         }
 
         if (!matched) {
-            try result.append(allocator, str[i]);
-            i += 1;
+            const ch = glob.decodeUtf8At(str, i);
+            try result.appendSlice(allocator, str[i .. i + ch.len]);
+            i += ch.len;
         }
     }
 
@@ -130,24 +139,27 @@ pub fn patternReplaceAnchored(allocator: std.mem.Allocator, str: []const u8, pat
     defer result.deinit(allocator);
 
     if (anchor == '#') {
-        // Longest match anchored at start.
+        // Longest match anchored at start (on UTF-8 boundaries).
         var match_len = str.len;
-        while (true) : (match_len -= 1) {
+        while (true) {
             if (glob.matchGlob(pattern, str[0..match_len])) {
                 try result.appendSlice(allocator, replacement);
                 try result.appendSlice(allocator, str[match_len..]);
                 return result.toOwnedSlice(allocator);
             }
             if (match_len == 0) break;
+            match_len = glob.prevUtf8Boundary(str, match_len);
         }
-    } else { // '%' - longest match anchored at end
+    } else { // '%' - longest match anchored at end (on UTF-8 boundaries).
         var start: usize = 0;
-        while (start <= str.len) : (start += 1) {
+        while (true) {
             if (glob.matchGlob(pattern, str[start..])) {
                 try result.appendSlice(allocator, str[0..start]);
                 try result.appendSlice(allocator, replacement);
                 return result.toOwnedSlice(allocator);
             }
+            if (start >= str.len) break;
+            start += glob.decodeUtf8At(str, start).len;
         }
     }
     return allocator.dupe(u8, str);
@@ -257,4 +269,31 @@ test "utf8Slice handles positive, negative, bounds, minInt, and invalid UTF-8" {
     const bad = "\xffกข";
     try std.testing.expectEqualSlices(u8, "ก", utf8Slice(bad, 1, 1));
     try std.testing.expectEqualSlices(u8, "\xffก", utf8Slice(bad, 0, 2));
+}
+
+test "stripPrefix, stripSuffix, and patternReplace respect UTF-8 boundaries" {
+    try std.testing.expectEqualStrings("ขค", stripPrefix("กขค", "?", false));
+    try std.testing.expectEqualStrings("กขค", stripPrefix("กขค", "*", false));
+    try std.testing.expectEqualStrings("", stripPrefix("กขค", "*", true));
+    try std.testing.expectEqualStrings("ขค", stripPrefix("กขค", "[กข]", false));
+    try std.testing.expectEqualStrings("กข", stripSuffix("กขค", "?", false));
+    try std.testing.expectEqualStrings("กขค", stripSuffix("กขค", "*", false));
+    try std.testing.expectEqualStrings("", stripSuffix("กขค", "*", true));
+    try std.testing.expectEqualStrings("กข", stripSuffix("กขค", "[ขค]", false));
+
+    const r1 = try patternReplace(std.testing.allocator, "กขค", "?", "X", false);
+    defer std.testing.allocator.free(r1);
+    try std.testing.expectEqualStrings("Xขค", r1);
+
+    const r2 = try patternReplace(std.testing.allocator, "aก🦀b", "?", "X", true);
+    defer std.testing.allocator.free(r2);
+    try std.testing.expectEqualStrings("XXXX", r2);
+
+    const r3 = try patternReplaceAnchored(std.testing.allocator, "กขค", "?", "X", false, '#');
+    defer std.testing.allocator.free(r3);
+    try std.testing.expectEqualStrings("Xขค", r3);
+
+    const r4 = try patternReplaceAnchored(std.testing.allocator, "กขค", "?", "X", false, '%');
+    defer std.testing.allocator.free(r4);
+    try std.testing.expectEqualStrings("กขX", r4);
 }

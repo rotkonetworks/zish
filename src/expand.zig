@@ -17,6 +17,7 @@ const std = @import("std");
 const Shell = @import("Shell.zig");
 const compat = @import("compat.zig");
 const arith = @import("arith.zig");
+const glob = @import("glob.zig");
 const paramexp = @import("paramexp.zig");
 const lexer = @import("lexer.zig");
 
@@ -25,10 +26,12 @@ const lexer = @import("lexer.zig");
 /// when IFS is unset, nothing when IFS is empty), as bash does for "$*".
 /// The count is tracked in the "#" variable.
 fn appendPositionalParams(sh: *Shell, result: *std.ArrayList(u8), which: u8) !void {
-    const sep: ?u8 = if (which == '@') ' ' else if (sh.variables.get("IFS")) |ifs|
-        (if (ifs.len > 0) ifs[0] else null)
+    const sep: []const u8 = if (which == '@')
+        " "
+    else if (sh.variables.get("IFS")) |ifs|
+        (if (ifs.len > 0) ifs[0..glob.decodeUtf8At(ifs, 0).len] else "")
     else
-        ' ';
+        " ";
     const count_str = sh.variables.get("#") orelse return;
     const count = std.fmt.parseInt(usize, count_str, 10) catch return;
     var idx: usize = 1;
@@ -36,7 +39,7 @@ fn appendPositionalParams(sh: *Shell, result: *std.ArrayList(u8), which: u8) !vo
         var num_buf: [16]u8 = undefined;
         const num_str = std.fmt.bufPrint(&num_buf, "{d}", .{idx}) catch continue;
         if (sh.variables.get(num_str)) |val| {
-            if (idx > 1) if (sep) |c| try result.append(sh.allocator, c);
+            if (idx > 1 and sep.len > 0) try result.appendSlice(sh.allocator, sep);
             try result.appendSlice(sh.allocator, val);
         }
     }
@@ -564,15 +567,21 @@ pub fn allocOpt(sh: *Shell, input: []const u8, expand_tilde: bool) ![]const u8 {
                 // check for array expansion: ${arr[@]} or ${arr[*]} or ${arr[n]}
                 if (std.mem.endsWith(u8, var_name, "[@]") or std.mem.endsWith(u8, var_name, "[*]")) {
                     // expand all array elements
+                    const is_star = std.mem.endsWith(u8, var_name, "[*]");
                     const arr_name = var_name[0 .. var_name.len - 3];
                     if (sh.getArrayAll(arr_name)) |elements| {
                         // skip to closing brace
                         while (i < input.len and input[i] != '}') i += 1;
                         if (i < input.len and input[i] == '}') i += 1;
 
-                        // join elements with spaces
+                        const sep: []const u8 = if (!is_star)
+                            " "
+                        else if (sh.variables.get("IFS")) |ifs|
+                            (if (ifs.len > 0) ifs[0..glob.decodeUtf8At(ifs, 0).len] else "")
+                        else
+                            " ";
                         for (elements, 0..) |elem, idx| {
-                            if (idx > 0) try result.append(sh.allocator, ' ');
+                            if (idx > 0 and sep.len > 0) try result.appendSlice(sh.allocator, sep);
                             try result.appendSlice(sh.allocator, elem);
                         }
                         continue;

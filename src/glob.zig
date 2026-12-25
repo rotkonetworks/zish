@@ -220,6 +220,133 @@ fn walkRecursive(
     }
 }
 
+/// A decoded UTF-8 character or a single invalid raw byte (`valid == false`).
+/// Keeping `valid` prevents an invalid byte like 0xE0 from falsely matching
+/// Latin-1 U+00E0 ('à').
+pub const Utf8Char = struct {
+    cp: u21,
+    len: usize,
+    valid: bool,
+};
+
+pub inline fn decodeUtf8At(s: []const u8, pos: usize) Utf8Char {
+    const b0 = s[pos];
+    if (b0 < 0x80) return .{ .cp = b0, .len = 1, .valid = true };
+    const len = std.unicode.utf8ByteSequenceLength(b0) catch return .{ .cp = b0, .len = 1, .valid = false };
+    if (pos + len > s.len) return .{ .cp = b0, .len = 1, .valid = false };
+    const cp = std.unicode.utf8Decode(s[pos .. pos + len]) catch return .{ .cp = b0, .len = 1, .valid = false };
+    return .{ .cp = cp, .len = len, .valid = true };
+}
+
+/// Step backward one UTF-8 character (or one invalid byte) from `pos` in O(1).
+pub fn prevUtf8Boundary(s: []const u8, pos: usize) usize {
+    if (pos == 0) return 0;
+    if (s[pos - 1] < 0x80) return pos - 1;
+    var back: usize = 2;
+    while (back <= 4 and back <= pos) : (back += 1) {
+        const start = pos - back;
+        const ch = decodeUtf8At(s, start);
+        if (ch.valid and ch.len == back) return start;
+    }
+    return pos - 1;
+}
+
+/// Match a decoded UTF-8 character against the body of `[...]` (after any
+/// leading `!`/`^` and before the closing `]`). Shared by glob and `=~` regex.
+pub fn matchBracketBody(body: []const u8, negated: bool, ch: Utf8Char) bool {
+    var i: usize = 0;
+    var matched = false;
+    while (i < body.len) {
+        const c1 = decodeUtf8At(body, i);
+        const next_i = i + c1.len;
+        if (next_i < body.len and body[next_i] == '-' and next_i + 1 < body.len) {
+            const c2 = decodeUtf8At(body, next_i + 1);
+            if (ch.valid and c1.valid and c2.valid and ch.cp >= c1.cp and ch.cp <= c2.cp) {
+                matched = true;
+                break;
+            }
+            i = next_i + 1 + c2.len;
+        } else {
+            if (ch.valid == c1.valid and ch.cp == c1.cp) {
+                matched = true;
+                break;
+            }
+            i = next_i;
+        }
+    }
+    return if (negated) !matched else matched;
+}
+
+pub fn isIfsChar(ifs: []const u8, ch: Utf8Char) bool {
+    if (ch.valid and ch.cp < 0x80) {
+        return std.mem.indexOfScalar(u8, ifs, @intCast(ch.cp)) != null;
+    }
+    var i: usize = 0;
+    while (i < ifs.len) {
+        const d = decodeUtf8At(ifs, i);
+        if (d.valid == ch.valid and d.cp == ch.cp) return true;
+        i += d.len;
+    }
+    return false;
+}
+
+pub inline fn isIfsWhitespace(ifs: []const u8, ch: Utf8Char) bool {
+    return ch.valid and
+        (ch.cp == ' ' or ch.cp == '\t' or ch.cp == '\n' or ch.cp == '\r' or ch.cp == 0x0b or ch.cp == 0x0c) and
+        std.mem.indexOfScalar(u8, ifs, @intCast(ch.cp)) != null;
+}
+
+/// POSIX / UTF-8-aware `$IFS` field splitter: IFS whitespace runs collapse and
+/// trim at ends; each non-whitespace IFS character separates exactly one field
+/// (so consecutive non-whitespace delimiters yield empty fields).
+pub const IfsSplitter = struct {
+    s: []const u8,
+    ifs: []const u8,
+    pos: usize = 0,
+    done: bool = false,
+
+    pub fn init(s: []const u8, ifs: []const u8) IfsSplitter {
+        return .{ .s = s, .ifs = ifs };
+    }
+
+    fn skipWs(self: *IfsSplitter) void {
+        while (self.pos < self.s.len) {
+            const ch = decodeUtf8At(self.s, self.pos);
+            if (!isIfsWhitespace(self.ifs, ch)) break;
+            self.pos += ch.len;
+        }
+    }
+
+    pub fn next(self: *IfsSplitter) ?[]const u8 {
+        if (self.done) return null;
+        if (self.ifs.len == 0) {
+            self.done = true;
+            return if (self.s.len > 0) self.s else null;
+        }
+        self.skipWs();
+        if (self.pos >= self.s.len) {
+            self.done = true;
+            return null;
+        }
+        const start = self.pos;
+        while (self.pos < self.s.len) {
+            const ch = decodeUtf8At(self.s, self.pos);
+            if (isIfsChar(self.ifs, ch)) break;
+            self.pos += ch.len;
+        }
+        const field_end = self.pos;
+        self.skipWs();
+        if (self.pos < self.s.len) {
+            const ch = decodeUtf8At(self.s, self.pos);
+            if (isIfsChar(self.ifs, ch) and !isIfsWhitespace(self.ifs, ch)) {
+                self.pos += ch.len;
+                self.skipWs();
+            }
+        }
+        return self.s[start..field_end];
+    }
+};
+
 pub fn matchGlob(pattern: []const u8, text: []const u8) bool {
     return matchGlobImpl(pattern, text, 0, 0);
 }
@@ -244,63 +371,55 @@ fn matchGlobImpl(pattern: []const u8, text: []const u8, p_idx: usize, t_idx: usi
     // `\c` matches c literally (POSIX). Quoted pattern text reaches here
     // escaped this way (eval.zig patternFromWord): `[[ ax == a"*" ]]` is false.
     if (p_char == '\\' and p_idx + 1 < pattern.len) {
-        if (pattern[p_idx + 1] != text[t_idx]) return false;
-        return matchGlobImpl(pattern, text, p_idx + 2, t_idx + 1);
+        const p_esc = decodeUtf8At(pattern, p_idx + 1);
+        const t = decodeUtf8At(text, t_idx);
+        if (p_esc.valid != t.valid or p_esc.cp != t.cp) return false;
+        return matchGlobImpl(pattern, text, p_idx + 1 + p_esc.len, t_idx + t.len);
     }
 
     if (p_char == '*') {
-        // try matching zero or more characters
-        // first try matching zero characters
-        if (matchGlobImpl(pattern, text, p_idx + 1, t_idx)) {
+        // Collapse consecutive `*` to prevent redundant backtracking (fuzz safety).
+        var p_next = p_idx + 1;
+        while (p_next < pattern.len and pattern[p_next] == '*') p_next += 1;
+        // Try matching zero characters first, then one UTF-8 character.
+        if (matchGlobImpl(pattern, text, p_next, t_idx)) {
             return true;
         }
-        // then try matching one or more characters
-        return matchGlobImpl(pattern, text, p_idx, t_idx + 1);
+        const t = decodeUtf8At(text, t_idx);
+        return matchGlobImpl(pattern, text, p_next - 1, t_idx + t.len);
     } else if (p_char == '?') {
-        // match any single character
-        return matchGlobImpl(pattern, text, p_idx + 1, t_idx + 1);
+        // Match any single UTF-8 character.
+        const t = decodeUtf8At(text, t_idx);
+        return matchGlobImpl(pattern, text, p_idx + 1, t_idx + t.len);
     } else if (p_char == '[') {
-        // character class
-        const close_idx = std.mem.indexOfScalarPos(u8, pattern, p_idx, ']') orelse return false;
-        const char_class = pattern[p_idx + 1 .. close_idx];
-        const matched = matchCharClass(char_class, text[t_idx]);
-        if (!matched) return false;
-        return matchGlobImpl(pattern, text, close_idx + 1, t_idx + 1);
+        // Character class (supports leading `!`/`^` and leading literal `]`).
+        var scan = p_idx + 1;
+        if (scan < pattern.len and (pattern[scan] == '!' or pattern[scan] == '^')) scan += 1;
+        if (scan < pattern.len and pattern[scan] == ']') scan += 1;
+        if (std.mem.indexOfScalarPos(u8, pattern, scan, ']')) |close_idx| {
+            const char_class = pattern[p_idx + 1 .. close_idx];
+            const t = decodeUtf8At(text, t_idx);
+            if (!matchCharClass(char_class, t)) return false;
+            return matchGlobImpl(pattern, text, close_idx + 1, t_idx + t.len);
+        }
+        // Unclosed '[' matches literally.
+        const t = decodeUtf8At(text, t_idx);
+        if (!t.valid or t.cp != '[') return false;
+        return matchGlobImpl(pattern, text, p_idx + 1, t_idx + t.len);
     } else {
-        // literal character
-        if (p_char != text[t_idx]) return false;
-        return matchGlobImpl(pattern, text, p_idx + 1, t_idx + 1);
+        // Literal UTF-8 character.
+        const p = decodeUtf8At(pattern, p_idx);
+        const t = decodeUtf8At(text, t_idx);
+        if (p.valid != t.valid or p.cp != t.cp) return false;
+        return matchGlobImpl(pattern, text, p_idx + p.len, t_idx + t.len);
     }
 }
 
-fn matchCharClass(class: []const u8, char: u8) bool {
+fn matchCharClass(class: []const u8, ch: Utf8Char) bool {
     if (class.len == 0) return false;
-
     const negated = class[0] == '!' or class[0] == '^';
-    const chars = if (negated) class[1..] else class;
-
-    var i: usize = 0;
-    var matched = false;
-    while (i < chars.len) : (i += 1) {
-        if (i + 2 < chars.len and chars[i + 1] == '-') {
-            // range: a-z
-            const start = chars[i];
-            const end = chars[i + 2];
-            if (char >= start and char <= end) {
-                matched = true;
-                break;
-            }
-            i += 2;
-        } else {
-            // single char
-            if (char == chars[i]) {
-                matched = true;
-                break;
-            }
-        }
-    }
-
-    return if (negated) !matched else matched;
+    const body = if (negated) class[1..] else class;
+    return matchBracketBody(body, negated, ch);
 }
 
 fn stringLessThan(_: void, a: []const u8, b: []const u8) bool {
@@ -313,4 +432,96 @@ pub fn freeGlobResults(allocator: std.mem.Allocator, results: [][]const u8) void
         allocator.free(item);
     }
     allocator.free(results);
+}
+
+test "decodeUtf8At and prevUtf8Boundary handle valid and invalid UTF-8" {
+    const s = "aก\xff🦀";
+    try std.testing.expectEqual(Utf8Char{ .cp = 'a', .len = 1, .valid = true }, decodeUtf8At(s, 0));
+    try std.testing.expectEqual(Utf8Char{ .cp = 0x0e01, .len = 3, .valid = true }, decodeUtf8At(s, 1));
+    try std.testing.expectEqual(Utf8Char{ .cp = 0xff, .len = 1, .valid = false }, decodeUtf8At(s, 4));
+    try std.testing.expectEqual(Utf8Char{ .cp = 0x1f980, .len = 4, .valid = true }, decodeUtf8At(s, 5));
+
+    try std.testing.expectEqual(@as(usize, 5), prevUtf8Boundary(s, 9));
+    try std.testing.expectEqual(@as(usize, 4), prevUtf8Boundary(s, 5));
+    try std.testing.expectEqual(@as(usize, 1), prevUtf8Boundary(s, 4));
+    try std.testing.expectEqual(@as(usize, 0), prevUtf8Boundary(s, 1));
+    try std.testing.expectEqual(@as(usize, 0), prevUtf8Boundary(s, 0));
+}
+
+test "matchGlob handles UTF-8 wildcards, classes, escapes, and invalid bytes" {
+    try std.testing.expect(matchGlob("?", "ก"));
+    try std.testing.expect(matchGlob("?", "🦀"));
+    try std.testing.expect(!matchGlob("?", "กข"));
+    try std.testing.expect(matchGlob("??", "กข"));
+    try std.testing.expect(matchGlob("[กขค]", "ก"));
+    try std.testing.expect(!matchGlob("[กขค]", "ง"));
+    try std.testing.expect(matchGlob("[ก-ฮ]", "ข"));
+    try std.testing.expect(!matchGlob("[ก-ฮ]", "a"));
+    try std.testing.expect(matchGlob("[!ก-ฮ]", "a"));
+    try std.testing.expect(!matchGlob("[!ก-ฮ]", "ข"));
+    try std.testing.expect(matchGlob("[🦀🐟]", "🦀"));
+    try std.testing.expect(matchGlob("[]ก]", "]"));
+    try std.testing.expect(matchGlob("[]ก]", "ก"));
+    try std.testing.expect(matchGlob("[", "["));
+    try std.testing.expect(matchGlob("\\ก", "ก"));
+    try std.testing.expect(matchGlob("a***b", "aก🦀b"));
+    // Invalid byte 0xE0 must never match valid U+00E0 ('à').
+    try std.testing.expect(!matchGlob("à", "\xe0"));
+    try std.testing.expect(!matchGlob("[à]", "\xe0"));
+    try std.testing.expect(!matchGlob("[ -ÿ]", "\xe0"));
+}
+
+test "IfsSplitter handles POSIX and multibyte IFS" {
+    var it1 = IfsSplitter.init("a:b::c:", ":");
+    try std.testing.expectEqualStrings("a", it1.next().?);
+    try std.testing.expectEqualStrings("b", it1.next().?);
+    try std.testing.expectEqualStrings("", it1.next().?);
+    try std.testing.expectEqualStrings("c", it1.next().?);
+    try std.testing.expect(it1.next() == null);
+
+    var it2 = IfsSplitter.init(" a : b :: c : ", " :");
+    try std.testing.expectEqualStrings("a", it2.next().?);
+    try std.testing.expectEqualStrings("b", it2.next().?);
+    try std.testing.expectEqualStrings("", it2.next().?);
+    try std.testing.expectEqualStrings("c", it2.next().?);
+    try std.testing.expect(it2.next() == null);
+
+    var it3 = IfsSplitter.init("·ก·ข··ค·", "·");
+    try std.testing.expectEqualStrings("", it3.next().?);
+    try std.testing.expectEqualStrings("ก", it3.next().?);
+    try std.testing.expectEqualStrings("ข", it3.next().?);
+    try std.testing.expectEqualStrings("", it3.next().?);
+    try std.testing.expectEqualStrings("ค", it3.next().?);
+    try std.testing.expect(it3.next() == null);
+
+    var it4 = IfsSplitter.init("ขค", "ก");
+    try std.testing.expectEqualStrings("ขค", it4.next().?);
+    try std.testing.expect(it4.next() == null);
+
+    var it5 = IfsSplitter.init("a🐟b", "🦀");
+    try std.testing.expectEqualStrings("a🐟b", it5.next().?);
+    try std.testing.expect(it5.next() == null);
+
+    var it6 = IfsSplitter.init(":", ":");
+    try std.testing.expectEqualStrings("", it6.next().?);
+    try std.testing.expect(it6.next() == null);
+
+    var it7 = IfsSplitter.init("::", ":");
+    try std.testing.expectEqualStrings("", it7.next().?);
+    try std.testing.expectEqualStrings("", it7.next().?);
+    try std.testing.expect(it7.next() == null);
+
+    var it8 = IfsSplitter.init("a b", "");
+    try std.testing.expectEqualStrings("a b", it8.next().?);
+    try std.testing.expect(it8.next() == null);
+
+    var it9 = IfsSplitter.init("", " \t\n");
+    try std.testing.expect(it9.next() == null);
+
+    inline for ([_][]const u8{ "\r", "\x0b", "\x0c" }) |ws| {
+        var it_ws = IfsSplitter.init(ws ++ ws ++ "a" ++ ws ++ ws ++ "b" ++ ws ++ ws, ws);
+        try std.testing.expectEqualStrings("a", it_ws.next().?);
+        try std.testing.expectEqualStrings("b", it_ws.next().?);
+        try std.testing.expect(it_ws.next() == null);
+    }
 }

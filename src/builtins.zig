@@ -8,6 +8,7 @@ const parser = @import("parser.zig");
 const input_mod = @import("input.zig");
 const BindableAction = input_mod.BindableAction;
 const editor = @import("editor.zig");
+const glob = @import("glob.zig");
 const linkify = @import("linkify.zig");
 const compat = @import("compat.zig");
 const foreground = @import("foreground.zig");
@@ -1077,6 +1078,7 @@ fn read(shell: *Shell, args: []const []const u8) !u8 {
     }
 
     // assign to variable(s)
+    const ifs = shell.variables.get("IFS") orelse " \t\n";
     if (varnames_start >= args.len) {
         // no variable specified, use REPLY
         try setVar(shell, "REPLY", value);
@@ -1085,26 +1087,56 @@ fn read(shell: *Shell, args: []const []const u8) !u8 {
         if (varnames.len == 1) {
             // single variable gets the whole line with leading/trailing IFS
             // whitespace stripped (bash behaviour)
-            try setVar(shell, varnames[0], stripIfs(value));
+            try setVar(shell, varnames[0], stripIfsWs(value, ifs));
+        } else if (ifs.len == 0) {
+            // Empty IFS disables splitting: first var gets the whole line.
+            try setVar(shell, varnames[0], value);
+            for (varnames[1..]) |name| try setVar(shell, name, "");
         } else {
-            // multiple variables: split on IFS whitespace; the last variable
-            // gets all remaining fields (with internal separators preserved),
-            // matching bash/POSIX `read a b c` behaviour.
-            var rest = value;
+            // Multiple variables: split on POSIX/UTF-8 IFS; the last variable
+            // gets the remaining text (stripping trailing IFS whitespace, and
+            // a single trailing non-whitespace delimiter only when no other IFS
+            // char remains in it — matching bash `a:b:` vs `a:b:c:`).
+            var rest = trimLeadingIfsWs(value, ifs);
             for (varnames, 0..) |name, vi| {
                 const is_last = vi == varnames.len - 1;
                 if (is_last) {
-                    try setVar(shell, name, stripIfs(rest));
+                    var tail = trimTrailingIfsWs(rest, ifs);
+                    if (tail.len > 0) {
+                        const last_start = glob.prevUtf8Boundary(tail, tail.len);
+                        const last_ch = glob.decodeUtf8At(tail, last_start);
+                        if (glob.isIfsChar(ifs, last_ch) and !glob.isIfsWhitespace(ifs, last_ch)) {
+                            const before = trimTrailingIfsWs(tail[0..last_start], ifs);
+                            var has_ifs = false;
+                            var j: usize = 0;
+                            while (j < before.len) {
+                                const ch = glob.decodeUtf8At(before, j);
+                                if (glob.isIfsChar(ifs, ch)) {
+                                    has_ifs = true;
+                                    break;
+                                }
+                                j += ch.len;
+                            }
+                            if (!has_ifs) tail = before;
+                        }
+                    }
+                    try setVar(shell, name, tail);
                     break;
                 }
-                // skip leading IFS whitespace
-                var start: usize = 0;
-                while (start < rest.len and isIfsWhitespace(rest[start])) start += 1;
-                // find end of field
-                var end = start;
-                while (end < rest.len and !isIfsWhitespace(rest[end])) end += 1;
-                try setVar(shell, name, rest[start..end]);
-                rest = rest[end..];
+                var end: usize = 0;
+                while (end < rest.len) {
+                    const ch = glob.decodeUtf8At(rest, end);
+                    if (glob.isIfsChar(ifs, ch)) break;
+                    end += ch.len;
+                }
+                try setVar(shell, name, rest[0..end]);
+                rest = trimLeadingIfsWs(rest[end..], ifs);
+                if (rest.len > 0) {
+                    const ch = glob.decodeUtf8At(rest, 0);
+                    if (glob.isIfsChar(ifs, ch) and !glob.isIfsWhitespace(ifs, ch)) {
+                        rest = trimLeadingIfsWs(rest[ch.len..], ifs);
+                    }
+                }
             }
         }
     }
@@ -1212,16 +1244,29 @@ fn mapfile(shell: *Shell, args: []const []const u8) !u8 {
     return 0;
 }
 
-fn isIfsWhitespace(c: u8) bool {
-    return c == ' ' or c == '\t' or c == '\n';
+fn trimLeadingIfsWs(s: []const u8, ifs: []const u8) []const u8 {
+    var start: usize = 0;
+    while (start < s.len) {
+        const ch = glob.decodeUtf8At(s, start);
+        if (!glob.isIfsWhitespace(ifs, ch)) break;
+        start += ch.len;
+    }
+    return s[start..];
 }
 
-fn stripIfs(s: []const u8) []const u8 {
-    var start: usize = 0;
+fn trimTrailingIfsWs(s: []const u8, ifs: []const u8) []const u8 {
     var end = s.len;
-    while (start < end and isIfsWhitespace(s[start])) start += 1;
-    while (end > start and isIfsWhitespace(s[end - 1])) end -= 1;
-    return s[start..end];
+    while (end > 0) {
+        const prev = glob.prevUtf8Boundary(s, end);
+        const ch = glob.decodeUtf8At(s, prev);
+        if (!glob.isIfsWhitespace(ifs, ch)) break;
+        end = prev;
+    }
+    return s[0..end];
+}
+
+fn stripIfsWs(s: []const u8, ifs: []const u8) []const u8 {
+    return trimTrailingIfsWs(trimLeadingIfsWs(s, ifs), ifs);
 }
 
 // ============ test builtin ============
