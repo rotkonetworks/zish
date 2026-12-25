@@ -169,6 +169,224 @@ fn appendLit(sh: *Shell, out: *std.ArrayList(u8), text: []const u8, escape: bool
     }
 }
 
+pub const ArrayOp = struct {
+    name: []const u8,
+    is_star: bool,
+    mod: []const u8,
+};
+
+pub const ArrayExpansion = struct {
+    elements: [][]const u8,
+    is_star: bool,
+
+    pub fn deinit(self: ArrayExpansion, allocator: std.mem.Allocator) void {
+        for (self.elements) |elem| allocator.free(elem);
+        allocator.free(self.elements);
+    }
+};
+
+fn isArrayMod(mod: []const u8) bool {
+    if (mod.len == 0) return true;
+    return switch (mod[0]) {
+        '#', '%', '/', '^', ',' => true,
+        ':' => paramexp.isSubstringOffset(mod[1..]),
+        else => false,
+    };
+}
+
+fn findClosingBrace(input: []const u8, start: usize) usize {
+    var j = start;
+    var depth: usize = 1;
+    while (j < input.len and depth > 0) {
+        if (input[j] == '\\' and j + 1 < input.len) {
+            j += 2;
+            continue;
+        }
+        if (input[j] == '{') {
+            depth += 1;
+        } else if (input[j] == '}') {
+            depth -= 1;
+            if (depth == 0) return j;
+        }
+        j += 1;
+    }
+    return j;
+}
+
+/// Parse `${NAME[@]<op>}` or `${NAME[*]<op>}` where `<op>` is empty or an
+/// element-wise modifier (`#`, `%`, `/`, `^`, `,`, or `:offset[:len]`).
+/// Default/alternate/assign/error modifiers return null so they stay with
+/// `paramWithOperand` / scalar fallback.
+pub fn parseArrayOp(exp: []const u8) ?ArrayOp {
+    if (exp.len < 6 or !std.mem.startsWith(u8, exp, "${") or exp[exp.len - 1] != '}') return null;
+    const body = exp[2 .. exp.len - 1];
+    if (body.len == 0 or (!std.ascii.isAlphabetic(body[0]) and body[0] != '_')) return null;
+    var i: usize = 1;
+    while (i < body.len and (std.ascii.isAlphanumeric(body[i]) or body[i] == '_')) i += 1;
+    if (i + 3 > body.len or body[i] != '[' or (body[i + 1] != '@' and body[i + 1] != '*') or body[i + 2] != ']') {
+        return null;
+    }
+    const mod = body[i + 3 ..];
+    if (!isArrayMod(mod)) return null;
+    return .{
+        .name = body[0..i],
+        .is_star = body[i + 1] == '*',
+        .mod = mod,
+    };
+}
+
+const SliceBounds = struct { start: usize, end: usize };
+
+fn sliceArrayBounds(total: usize, mod: []const u8) SliceBounds {
+    var idx: usize = 1; // skip ':'
+    while (idx < mod.len and (mod[idx] == ' ' or mod[idx] == '\t')) idx += 1;
+    const offset = paramexp.parseOffsetExpr(mod, &idx);
+
+    var length: ?i64 = null;
+    if (idx < mod.len and mod[idx] == ':') {
+        idx += 1;
+        while (idx < mod.len and (mod[idx] == ' ' or mod[idx] == '\t')) idx += 1;
+        length = paramexp.parseOffsetExpr(mod, &idx);
+    }
+
+    const start: usize = if (offset < 0) blk: {
+        const abs_off = @abs(offset);
+        if (abs_off > total) return .{ .start = total, .end = total };
+        break :blk total - @as(usize, @intCast(abs_off));
+    } else @min(std.math.cast(usize, offset) orelse total, total);
+
+    const end: usize = if (length) |l| blk: {
+        if (l < 0) break :blk start;
+        break :blk @min(start +| (std.math.cast(usize, l) orelse total), total);
+    } else total;
+
+    return .{ .start = start, .end = end };
+}
+
+pub fn arrayOpIsEmpty(sh: *Shell, op: ArrayOp) bool {
+    const total = sh.getArrayLen(op.name) orelse 0;
+    if (total == 0) return true;
+    if (op.mod.len > 0 and op.mod[0] == ':') {
+        const b = sliceArrayBounds(total, op.mod);
+        return b.start >= b.end;
+    }
+    return false;
+}
+
+pub fn expandArrayOp(sh: *Shell, op: ArrayOp) anyerror!ArrayExpansion {
+    const raw_elems = sh.getArrayAll(op.name) orelse &.{};
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (out.items) |elem| sh.allocator.free(elem);
+        out.deinit(sh.allocator);
+    }
+
+    if (op.mod.len == 0) {
+        try out.ensureTotalCapacity(sh.allocator, raw_elems.len);
+        for (raw_elems) |elem| {
+            try out.append(sh.allocator, try sh.allocator.dupe(u8, elem));
+        }
+    } else switch (op.mod[0]) {
+        ':' => {
+            const b = sliceArrayBounds(raw_elems.len, op.mod);
+            try out.ensureTotalCapacity(sh.allocator, b.end - b.start);
+            for (raw_elems[b.start..b.end]) |elem| {
+                try out.append(sh.allocator, try sh.allocator.dupe(u8, elem));
+            }
+        },
+        '#', '%' => {
+            const is_prefix = op.mod[0] == '#';
+            const greedy = op.mod.len > 1 and op.mod[1] == op.mod[0];
+            const raw_pat = op.mod[if (greedy) 2 else 1 ..];
+            const pat = try operandWord(sh, raw_pat, true);
+            defer sh.allocator.free(pat);
+            try out.ensureTotalCapacity(sh.allocator, raw_elems.len);
+            for (raw_elems) |elem| {
+                const s = if (is_prefix)
+                    paramexp.stripPrefix(elem, pat, greedy)
+                else
+                    paramexp.stripSuffix(elem, pat, greedy);
+                try out.append(sh.allocator, try sh.allocator.dupe(u8, s));
+            }
+        },
+        '/' => {
+            var idx: usize = 1;
+            const replace_all = idx < op.mod.len and op.mod[idx] == '/';
+            if (replace_all) idx += 1;
+            var anchor: u8 = 0;
+            if (!replace_all and idx < op.mod.len and (op.mod[idx] == '#' or op.mod[idx] == '%')) {
+                anchor = op.mod[idx];
+                idx += 1;
+            }
+            const pat_start = idx;
+            var depth: usize = 0;
+            while (idx < op.mod.len) {
+                if (op.mod[idx] == '\\' and idx + 1 < op.mod.len) {
+                    idx += 2;
+                    continue;
+                }
+                if (op.mod[idx] == '{') {
+                    depth += 1;
+                } else if (op.mod[idx] == '}' and depth > 0) {
+                    depth -= 1;
+                } else if (op.mod[idx] == '/' and depth == 0) {
+                    break;
+                }
+                idx += 1;
+            }
+            const raw_pat = op.mod[pat_start..idx];
+            const raw_rep: []const u8 = if (idx < op.mod.len and op.mod[idx] == '/') op.mod[idx + 1 ..] else "";
+            const pat = try operandWord(sh, raw_pat, true);
+            defer sh.allocator.free(pat);
+            const rep = try operandWord(sh, raw_rep, false);
+            defer sh.allocator.free(rep);
+            try out.ensureTotalCapacity(sh.allocator, raw_elems.len);
+            for (raw_elems) |elem| {
+                const replaced = try paramexp.patternReplaceAnchored(sh.allocator, elem, pat, rep, replace_all, anchor);
+                errdefer sh.allocator.free(replaced);
+                try out.append(sh.allocator, replaced);
+            }
+        },
+        '^', ',' => {
+            const upper = op.mod[0] == '^';
+            const all = op.mod.len > 1 and op.mod[1] == op.mod[0];
+            const raw_pat = op.mod[if (all) 2 else 1 ..];
+            const pat = try operandWord(sh, raw_pat, true);
+            defer sh.allocator.free(pat);
+            try out.ensureTotalCapacity(sh.allocator, raw_elems.len);
+            for (raw_elems) |elem| {
+                const modified = try paramexp.modifyCase(sh.allocator, elem, upper, all, pat);
+                errdefer sh.allocator.free(modified);
+                try out.append(sh.allocator, modified);
+            }
+        },
+        else => unreachable,
+    }
+
+    return .{
+        .elements = try out.toOwnedSlice(sh.allocator),
+        .is_star = op.is_star,
+    };
+}
+
+fn arrayJoinSep(sh: *Shell, is_star: bool) []const u8 {
+    if (!is_star) return " ";
+    if (sh.variables.get("IFS")) |ifs| {
+        return if (ifs.len > 0) ifs[0..glob.decodeUtf8At(ifs, 0).len] else "";
+    }
+    return " ";
+}
+
+fn joinArrayElements(allocator: std.mem.Allocator, elements: []const []const u8, sep: []const u8) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    for (elements, 0..) |elem, idx| {
+        if (idx > 0 and sep.len > 0) try buf.appendSlice(allocator, sep);
+        try buf.appendSlice(allocator, elem);
+    }
+    return buf.toOwnedSlice(allocator);
+}
+
 // ${@:offset} / ${@:offset:len} — positional params starting at `offset`
 // (1-based, like bash: offset 1 is $1), space-joined. `length` limits count.
 fn appendPositionalSlice(sh: *Shell, result: *std.ArrayList(u8), offset: usize, length: ?usize) !void {
@@ -389,7 +607,7 @@ pub fn allocOpt(sh: *Shell, input: []const u8, expand_tilde: bool) ![]const u8 {
                     // Execute command and capture output
                     const cmd_output = executeCommandAndCapture(sh, command) catch "";
                     defer if (cmd_output.len > 0) sh.allocator.free(cmd_output);
-                    try result.appendSlice(sh.allocator, std.mem.trimEnd(u8, cmd_output, "\n\r"));
+                    try result.appendSlice(sh.allocator, std.mem.trimEnd(u8, cmd_output, "\n"));
                     continue;
                 } else {
                     // Unmatched parens, treat as regular text
@@ -566,25 +784,33 @@ pub fn allocOpt(sh: *Shell, input: []const u8, expand_tilde: bool) ![]const u8 {
 
                 // check for array expansion: ${arr[@]} or ${arr[*]} or ${arr[n]}
                 if (std.mem.endsWith(u8, var_name, "[@]") or std.mem.endsWith(u8, var_name, "[*]")) {
-                    // expand all array elements
                     const is_star = std.mem.endsWith(u8, var_name, "[*]");
                     const arr_name = var_name[0 .. var_name.len - 3];
-                    if (sh.getArrayAll(arr_name)) |elements| {
-                        // skip to closing brace
-                        while (i < input.len and input[i] != '}') i += 1;
-                        if (i < input.len and input[i] == '}') i += 1;
-
-                        const sep: []const u8 = if (!is_star)
-                            " "
-                        else if (sh.variables.get("IFS")) |ifs|
-                            (if (ifs.len > 0) ifs[0..glob.decodeUtf8At(ifs, 0).len] else "")
-                        else
-                            " ";
-                        for (elements, 0..) |elem, idx| {
+                    const close_idx = findClosingBrace(input, i);
+                    const mod = input[i..close_idx];
+                    if (isArrayMod(mod)) {
+                        i = if (close_idx < input.len and input[close_idx] == '}') close_idx + 1 else close_idx;
+                        const expanded = try expandArrayOp(sh, .{
+                            .name = arr_name,
+                            .is_star = is_star,
+                            .mod = mod,
+                        });
+                        defer expanded.deinit(sh.allocator);
+                        const sep = arrayJoinSep(sh, is_star);
+                        for (expanded.elements, 0..) |elem, idx| {
                             if (idx > 0 and sep.len > 0) try result.appendSlice(sh.allocator, sep);
                             try result.appendSlice(sh.allocator, elem);
                         }
                         continue;
+                    }
+                    // Default/alternate modifiers (`${arr[@]:-x}` etc.): join
+                    // existing elements if non-empty and fall through.
+                    if (sh.getArrayAll(arr_name)) |elements| {
+                        if (elements.len > 0) {
+                            const joined = try joinArrayElements(sh.allocator, elements, arrayJoinSep(sh, is_star));
+                            owned_value = joined;
+                            var_value = joined;
+                        }
                     }
                 } else if (splitSubscript(var_name)) |sub| {
                     // array element: ${arr[n]}
@@ -707,31 +933,22 @@ pub fn allocOpt(sh: *Shell, input: []const u8, expand_tilde: bool) ![]const u8 {
                         try result.appendSlice(sh.allocator, paramexp.utf8Slice(v, offset, length));
                     }
                 } else if (i < input.len and (input[i] == '^' or input[i] == ',')) {
-                    // ${VAR^} ${VAR^^} ${VAR,} ${VAR,,} - case modification (bash).
+                    // ${VAR^pat} ${VAR^^pat} ${VAR,pat} ${VAR,,pat} - Unicode case modification (bash).
                     const op = input[i];
                     i += 1;
                     const all = i < input.len and input[i] == op;
                     if (all) i += 1;
-                    // Optional pattern (only the pattern's matching chars are converted); we
-                    // support the common no-pattern form and treat any pattern as "match all".
-                    while (i < input.len and input[i] != '}') i += 1;
-                    if (i < input.len and input[i] == '}') i += 1;
+                    const pat_start = i;
+                    const close_idx = findClosingBrace(input, i);
+                    const raw_pat = input[pat_start..close_idx];
+                    i = if (close_idx < input.len and input[close_idx] == '}') close_idx + 1 else close_idx;
 
                     if (var_value) |v| {
-                        const upper = op == '^';
-                        if (all) {
-                            for (v) |ch| {
-                                try result.append(sh.allocator, if (upper) std.ascii.toUpper(ch) else std.ascii.toLower(ch));
-                            }
-                        } else {
-                            for (v, 0..) |ch, idx| {
-                                if (idx == 0) {
-                                    try result.append(sh.allocator, if (upper) std.ascii.toUpper(ch) else std.ascii.toLower(ch));
-                                } else {
-                                    try result.append(sh.allocator, ch);
-                                }
-                            }
-                        }
+                        const pat = try operandWord(sh, raw_pat, true);
+                        defer sh.allocator.free(pat);
+                        const modified = try paramexp.modifyCase(sh.allocator, v, op == '^', all, pat);
+                        defer sh.allocator.free(modified);
+                        try result.appendSlice(sh.allocator, modified);
                     }
                 } else {
                     // Original modifier handling: ${VAR:-default}, ${VAR:+alt}, ${VAR:?error}
@@ -875,7 +1092,7 @@ pub fn allocOpt(sh: *Shell, input: []const u8, expand_tilde: bool) ![]const u8 {
                 // Execute command and capture output
                 const cmd_output = executeCommandAndCapture(sh, command) catch "";
                 defer if (cmd_output.len > 0) sh.allocator.free(cmd_output);
-                try result.appendSlice(sh.allocator, std.mem.trimEnd(u8, cmd_output, "\n\r"));
+                try result.appendSlice(sh.allocator, std.mem.trimEnd(u8, cmd_output, "\n"));
             } else {
                 // Unmatched backtick, treat as regular text
                 try result.append(sh.allocator, '`');

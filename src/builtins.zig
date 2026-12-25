@@ -892,11 +892,21 @@ fn readUtf8Char(fd: compat.posix.fd_t, timeout_secs: ?u32, timeout_ms: i32, out:
     return .{ .len = len, .hit_delim = false };
 }
 
+fn isValidIdentifier(name: []const u8) bool {
+    if (name.len == 0) return false;
+    if (!std.ascii.isAlphabetic(name[0]) and name[0] != '_') return false;
+    for (name[1..]) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+    }
+    return true;
+}
+
 fn read(shell: *Shell, args: []const []const u8) !u8 {
-    // parse options
+    // parse options (supports separate and combined short flags, e.g. -ra arr)
     var prompt: ?[]const u8 = null;
     var timeout_secs: ?u32 = null;
     var nchars: ?usize = null;
+    var array_name: ?[]const u8 = null;
     var silent = false;
     var raw = false;
     var varnames_start: usize = 1;
@@ -904,44 +914,64 @@ fn read(shell: *Shell, args: []const []const u8) !u8 {
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (arg.len == 0 or arg[0] != '-') break;
-
-        if (std.mem.eql(u8, arg, "-p")) {
+        if (arg.len <= 1 or arg[0] != '-') break;
+        if (std.mem.eql(u8, arg, "--")) {
             i += 1;
-            if (i >= args.len) {
-                try shell.stderr().writeAll("read: -p requires prompt string\n");
-                return 1;
-            }
-            prompt = args[i];
-        } else if (std.mem.eql(u8, arg, "-t")) {
-            i += 1;
-            if (i >= args.len) {
-                try shell.stderr().writeAll("read: -t requires timeout\n");
-                return 1;
-            }
-            timeout_secs = std.fmt.parseInt(u32, args[i], 10) catch {
-                try shell.stderr().writeAll("read: invalid timeout\n");
-                return 1;
-            };
-        } else if (std.mem.eql(u8, arg, "-n")) {
-            i += 1;
-            if (i >= args.len) {
-                try shell.stderr().writeAll("read: -n requires count\n");
-                return 1;
-            }
-            nchars = std.fmt.parseInt(usize, args[i], 10) catch {
-                try shell.stderr().writeAll("read: invalid count\n");
-                return 1;
-            };
-        } else if (std.mem.eql(u8, arg, "-s")) {
-            silent = true;
-        } else if (std.mem.eql(u8, arg, "-r")) {
-            raw = true;
-        } else if (std.mem.eql(u8, arg, "--")) {
-            i += 1;
+            varnames_start = i;
             break;
-        } else {
-            break; // not an option, must be varname
+        }
+
+        var j: usize = 1;
+        while (j < arg.len) : (j += 1) {
+            const flag = arg[j];
+            switch (flag) {
+                's' => silent = true,
+                'r' => raw = true,
+                'p', 't', 'n', 'a' => {
+                    const opt_val: []const u8 = if (j + 1 < arg.len) blk: {
+                        const rest = arg[j + 1 ..];
+                        j = arg.len - 1;
+                        break :blk rest;
+                    } else blk: {
+                        i += 1;
+                        if (i >= args.len) {
+                            const msg = switch (flag) {
+                                'p' => "read: -p requires prompt string\n",
+                                't' => "read: -t requires timeout\n",
+                                'n' => "read: -n requires count\n",
+                                'a' => "read: -a requires array name\n",
+                                else => unreachable,
+                            };
+                            try shell.stderr().writeAll(msg);
+                            return 1;
+                        }
+                        break :blk args[i];
+                    };
+                    switch (flag) {
+                        'p' => prompt = opt_val,
+                        't' => timeout_secs = std.fmt.parseInt(u32, opt_val, 10) catch {
+                            try shell.stderr().writeAll("read: invalid timeout\n");
+                            return 1;
+                        },
+                        'n' => nchars = std.fmt.parseInt(usize, opt_val, 10) catch {
+                            try shell.stderr().writeAll("read: invalid count\n");
+                            return 1;
+                        },
+                        'a' => {
+                            if (!isValidIdentifier(opt_val)) {
+                                try shell.stderr().print("read: '{s}': not a valid identifier\n", .{opt_val});
+                                return 1;
+                            }
+                            array_name = opt_val;
+                        },
+                        else => unreachable,
+                    }
+                },
+                else => {
+                    try shell.stderr().print("read: -{c}: invalid option\n", .{flag});
+                    return 1;
+                },
+            }
         }
         varnames_start = i + 1;
     }
@@ -1077,9 +1107,17 @@ fn read(shell: *Shell, args: []const []const u8) !u8 {
         value = line_buf.items;
     }
 
-    // assign to variable(s)
+    // assign to variable(s) or array (-a)
     const ifs = shell.variables.get("IFS") orelse " \t\n";
-    if (varnames_start >= args.len) {
+    if (array_name) |arr_name| {
+        var elems: std.ArrayList([]const u8) = .empty;
+        defer elems.deinit(shell.allocator);
+        var it = glob.IfsSplitter.init(value, ifs);
+        while (it.next()) |field| {
+            try elems.append(shell.allocator, field);
+        }
+        try shell.setArray(arr_name, elems.items);
+    } else if (varnames_start >= args.len) {
         // no variable specified, use REPLY
         try setVar(shell, "REPLY", value);
     } else {

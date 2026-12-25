@@ -3,6 +3,7 @@
 //! only dependency is glob matching.
 const std = @import("std");
 const glob = @import("glob.zig");
+const unicode_case = @import("unicode_case.zig");
 
 pub fn isSubstringOffset(rest: []const u8) bool {
     if (rest.len == 0) return false;
@@ -165,6 +166,41 @@ pub fn patternReplaceAnchored(allocator: std.mem.Allocator, str: []const u8, pat
     return allocator.dupe(u8, str);
 }
 
+/// Modify case of the first UTF-8 character (`all == false`) or all UTF-8
+/// characters (`all == true`) in `str`, optionally restricted to characters
+/// matching `pattern` (bash `${var^pat}`, `${var^^pat}`, `${var,pat}`, `${var,,pat}`).
+pub fn modifyCase(allocator: std.mem.Allocator, str: []const u8, upper: bool, all: bool, pattern: []const u8) ![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, str.len);
+
+    var i: usize = 0;
+    var enc_buf: [4]u8 = undefined;
+    while (i < str.len) {
+        const ch = glob.decodeUtf8At(str, i);
+        const raw = str[i .. i + ch.len];
+        const should_check = all or i == 0;
+        if (should_check and ch.valid and (pattern.len == 0 or glob.matchGlob(pattern, raw))) {
+            const mapped = if (upper) unicode_case.toUpper(ch.cp) else unicode_case.toLower(ch.cp);
+            if (mapped == ch.cp) {
+                try out.appendSlice(allocator, raw);
+            } else {
+                const n = std.unicode.utf8Encode(mapped, &enc_buf) catch {
+                    try out.appendSlice(allocator, raw);
+                    i += ch.len;
+                    continue;
+                };
+                try out.appendSlice(allocator, enc_buf[0..n]);
+            }
+        } else {
+            try out.appendSlice(allocator, raw);
+        }
+        i += ch.len;
+    }
+
+    return out.toOwnedSlice(allocator);
+}
+
 /// Length in bytes of the UTF-8 character starting at `s[pos]`.
 /// Valid RFC 3629 sequences return 1..4; invalid, truncated, overlong,
 /// surrogate, or >U+10FFFF lead bytes return 1 (strict RFC 3629; note bash
@@ -296,4 +332,35 @@ test "stripPrefix, stripSuffix, and patternReplace respect UTF-8 boundaries" {
     const r4 = try patternReplaceAnchored(std.testing.allocator, "กขค", "?", "X", false, '%');
     defer std.testing.allocator.free(r4);
     try std.testing.expectEqualStrings("กขX", r4);
+}
+
+test "modifyCase handles Unicode, single/all, patterns, and invalid UTF-8" {
+    const a = std.testing.allocator;
+    const cases = [_]struct {
+        s: []const u8,
+        upper: bool,
+        all: bool,
+        pat: []const u8,
+        want: []const u8,
+    }{
+        .{ .s = "école", .upper = true, .all = false, .pat = "", .want = "École" },
+        .{ .s = "école", .upper = true, .all = true, .pat = "", .want = "ÉCOLE" },
+        .{ .s = "ÉCOLE", .upper = false, .all = false, .pat = "", .want = "éCOLE" },
+        .{ .s = "ÉCOLE", .upper = false, .all = true, .pat = "", .want = "école" },
+        .{ .s = "αλφα βητα", .upper = true, .all = true, .pat = "", .want = "ΑΛΦΑ ΒΗΤΑ" },
+        .{ .s = "ΑΛΦΑ", .upper = false, .all = true, .pat = "", .want = "αλφα" },
+        .{ .s = "привет", .upper = true, .all = false, .pat = "", .want = "Привет" },
+        .{ .s = "привет", .upper = true, .all = true, .pat = "", .want = "ПРИВЕТ" },
+        .{ .s = "hello world", .upper = true, .all = true, .pat = "[aeiou]", .want = "hEllO wOrld" },
+        .{ .s = "hello", .upper = true, .all = false, .pat = "[h]", .want = "Hello" },
+        .{ .s = "hello", .upper = true, .all = false, .pat = "[b]", .want = "hello" },
+        .{ .s = "école", .upper = true, .all = true, .pat = "[é]", .want = "École" },
+        .{ .s = "\xffabc", .upper = true, .all = false, .pat = "", .want = "\xffabc" },
+        .{ .s = "\xffabc", .upper = true, .all = true, .pat = "", .want = "\xffABC" },
+    };
+    for (cases) |tc| {
+        const got = try modifyCase(a, tc.s, tc.upper, tc.all, tc.pat);
+        defer a.free(got);
+        try std.testing.expectEqualSlices(u8, tc.want, got);
+    }
 }

@@ -1475,6 +1475,32 @@ same_as_bash_utf8 "utf8 match/ifs: POSIX non-whitespace IFS delimiters" \
 same_as_bash_utf8 "utf8 match/ifs: read with custom and multibyte IFS" \
     'printf "ก·ข·ค·ง\n" | { IFS="·" read a b c; printf "[%s|%s|%s]\n" "$a" "$b" "$c"; }; printf "ก·ข··ค·ง\n" | { IFS="·" read a b c; printf "[%s|%s|%s]\n" "$a" "$b" "$c"; }; printf "·ก·\n" | { IFS="·" read a; printf "[%s]\n" "$a"; }; printf "  ก  \n" | { IFS=" ·" read a; printf "[%s]\n" "$a"; }; printf "a🦀b🦀c\n" | { IFS="🦀" read a b c; printf "[%s|%s|%s]\n" "$a" "$b" "$c"; }; printf "a:b:c:d\n" | { IFS=: read a b c; printf "[%s|%s|%s]\n" "$a" "$b" "$c"; }; printf "  a : b : c : d  \n" | { IFS=" :" read a b c; printf "[%s|%s|%s]\n" "$a" "$b" "$c"; }; printf "a:b:\n" | { IFS=: read a b; printf "[%s|%s]\n" "$a" "$b"; }; printf "a:b:c:\n" | { IFS=: read a b; printf "[%s|%s]\n" "$a" "$b"; }; printf "  a  \n" | { IFS="" read a; printf "[%s]\n" "$a"; }; printf "a b c\n" | { IFS="" read a b; printf "[%s|%s]\n" "$a" "$b"; }'
 
+# --- #50: command substitution strips only trailing \n, not \r ---
+same_as_bash "cmdsub preserves trailing CR (#50)" \
+    'x=$(printf "a\r\n"); printf "%s" "$x" | od -tx1 -An; y=$(printf "a\r\r\n\n"); printf "%s" "$y" | od -tx1 -An; z=`printf "b\r\n"`; printf "%s" "$z" | od -tx1 -An; w=$(printf "c\n\n"); printf "%s" "$w" | od -tx1 -An'
+
+# --- #51: POSIX character classes in glob, case, [[ == ]], and =~ ---
+same_as_bash "POSIX char classes in [[ == ]], case, and =~ (#51)" \
+    '[[ a == [[:alpha:]] ]] && echo a; [[ 5 == [[:digit:]] ]] && echo d; [[ f == [[:xdigit:]] ]] && echo x; [[ 9 == [[:alnum:]] ]] && echo an; [[ A == [[:upper:]] ]] && echo u; [[ z == [[:lower:]] ]] && echo l; [[ " " == [[:space:]] ]] && echo s; [[ "	" == [[:blank:]] ]] && echo b; [[ "!" == [[:punct:]] ]] && echo p; [[ "_" == [[:word:]] ]] && echo w; [[ a == [[:alpha:][:digit:]] ]] && echo multi; [[ "!" == [![:alnum:]] ]] && echo neg; [[ x == [[:alpha:]0-9] ]] && echo mix; [[ "]" == [][:alpha:]] ]] && echo rbr; case a in [[:alpha:]]) echo case;; esac; [[ "abc123" =~ ^[[:alpha:]]+[[:digit:]]+$ ]] && echo re; [[(a == a)]] && echo nosp'
+same_as_bash "POSIX char class pathname glob (#51)" \
+    'mkdir -p pcls.$$ && cd pcls.$$ && touch alpha 1num _under && echo [[:alpha:]]* [[:digit:]]* && cd .. && rm -rf pcls.$$'
+same_as_bash_utf8 "POSIX char classes UTF-8 (#51)" \
+    '[[ "é" == [[:alpha:]] ]] && echo ea; [[ "ก" == [[:alpha:]] ]] && echo ta; [[ "É" == [[:upper:]] ]] && echo Eu; [[ "é" == [[:lower:]] ]] && echo el; [[ "　" == [[:space:]] ]] && echo fwsp; [[ "🦀" == [[:punct:]] ]] && echo emp'
+
+# --- #52: read -a ARRAY ---
+same_as_bash "read -a basic, flags, IFS, empty, overwrite (#52)" \
+    'read -a a <<< "one two three"; printf "n=%d [%s][%s][%s]\n" "${#a[@]}" "${a[0]}" "${a[1]}" "${a[2]}"; read -ra a <<< "  a  b	c  "; printf "ws=%d [%s][%s][%s]\n" "${#a[@]}" "${a[0]}" "${a[1]}" "${a[2]}"; IFS=: read -r -a a <<< "x:y::z:"; printf "c=%d [%s][%s][%s][%s]\n" "${#a[@]}" "${a[0]}" "${a[1]}" "${a[2]}" "${a[3]}"; IFS=: read -r -a a <<< ":x:"; printf "lc=%d [%s][%s]\n" "${#a[@]}" "${a[0]}" "${a[1]}"; IFS=: read -r -a a <<< ":"; printf "1c=%d [%s]\n" "${#a[@]}" "${a[0]}"; IFS=: read -r -a a <<< "::"; printf "2c=%d [%s][%s]\n" "${#a[@]}" "${a[0]}" "${a[1]}"; IFS="" read -r -a a <<< "  a b  "; printf "ei=%d [%s]\n" "${#a[@]}" "${a[0]}"; read -r -a a <<< ""; printf "e=%d\n" "${#a[@]}"; read -r -a a <<< "   "; printf "ow=%d\n" "${#a[@]}"; a=(old1 old2); read -r -a a <<< "new"; printf "ov=%d [%s]\n" "${#a[@]}" "${a[0]}"'
+same_as_bash_utf8 "read -ra multibyte IFS (#52)" \
+    'IFS="·" read -ra a <<< "ก·ข··ค"; printf "%d [%s][%s][%s][%s]\n" "${#a[@]}" "${a[0]}" "${a[1]}" "${a[2]}" "${a[3]}"'
+
+# --- #53: array element-wise parameter expansion ---
+same_as_bash "array element-wise paramexp (#53)" \
+    'a=("foo bar" "foo baz" "qux"); printf "s@:"; printf "[%s]" "${a[@]/foo/X}"; echo; printf "s*:"; printf "[%s]" "${a[*]/foo/X}"; echo; printf "g@:"; printf "[%s]" "${a[@]//o/0}"; echo; printf "h@:"; printf "[%s]" "${a[@]/#foo/X}"; echo; printf "t@:"; printf "[%s]" "${a[@]/%baz/Z}"; echo; printf "p@:"; printf "[%s]" "${a[@]#foo }"; echo; printf "pp@:"; printf "[%s]" "${a[@]##* }"; echo; printf "sf@:"; printf "[%s]" "${a[@]% *}"; echo; printf "sff@:"; printf "[%s]" "${a[@]%% *}"; echo; printf "u@:"; printf "[%s]" "${a[@]^}"; echo; printf "uu@:"; printf "[%s]" "${a[@]^^}"; echo; b=("FOO" "BAR"); printf "l@:"; printf "[%s]" "${b[@],}"; echo; printf "ll@:"; printf "[%s]" "${b[@],,}"; echo; printf "sl@:"; printf "[%s]" "${a[@]:1:2}"; echo; printf "sl*:"; printf "[%s]" "${a[*]:1:2}"; echo; printf "sn@:"; printf "[%s]" "${a[@]: -2:1}"; echo; IFS=:; printf "ifs*:[%s]\n" "${a[*]/foo/X}"; printf "us@:"; printf "[%s]" ${a[@]/foo/X}; echo; unset IFS; e=(); printf "em@:"; set -- "${e[@]/a/b}"; echo $#; printf "esl@:"; set -- "${a[@]:1:0}"; echo $#; printf "att:"; printf "[%s]" "P${a[@]/foo/X}S"; echo; y=ZZ; printf "nest:"; printf "[%s]" "${a[@]/foo/${y}}"; echo; c=("a" "b" "c"); printf "del:"; printf "[%s]" "${c[@]/a/}"; echo'
+
+# --- #54: Unicode case modification and patterns ---
+same_as_bash_utf8 "Unicode case modification and patterns (#54)" \
+    's="école"; printf "%s|%s\n" "${s^}" "${s^^}"; S="ÉCOLE"; printf "%s|%s\n" "${S,}" "${S,,}"; g="αλφα βητα"; printf "%s|%s\n" "${g^}" "${g^^}"; G="ΑΛΦΑ"; printf "%s\n" "${G,,}"; c="привет"; printf "%s|%s\n" "${c^}" "${c^^}"; p="hello world"; printf "%s|%s|%s|%s\n" "${p^^[aeiou]}" "${p^[h]}" "${p^[b]}" "${s^^[é]}"'
+
 # Invocation: same argv to both shells. -c is a boolean flag and the command
 # is the first operand, so options may follow it. Claude Code runs
 # `$SHELL -c -l '<cmd>'`; zish used to take `-l` as the command string.

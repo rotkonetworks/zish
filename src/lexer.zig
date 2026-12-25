@@ -665,18 +665,22 @@ pub const Lexer = struct {
                             return self.makeTokenValue(.RightBrace, "}");
                         },
                         '[' => {
-                            // '[[' is the test-open keyword.
+                            // '[[' is the test-open keyword only when not immediately
+                            // starting a longer word such as `[[:alpha:]]` or `[[foo]]`.
                             if (self.peekN(1) == @as(u8, '[')) {
-                                _ = self.advance();
-                                _ = self.advance();
-                                return self.makeTokenValue(.TestOpen, "[[");
-                            }
-                            // A lone '[' followed by whitespace/operator/EOF is the
-                            // `test` builtin command word. Otherwise '[' begins a
-                            // glob character class (e.g. [abc]*), or a `[[ ]]`
-                            // pattern like [0-9]+ — lex the whole word so pathname
-                            // expansion / the test evaluator sees the pattern.
-                            if (self.peekN(1)) |nxt| {
+                                const after = self.peekN(2);
+                                if (after == null or !continuesWordAfterQuote(after.?)) {
+                                    _ = self.advance();
+                                    _ = self.advance();
+                                    return self.makeTokenValue(.TestOpen, "[[");
+                                }
+                                self.state = .word;
+                            } else if (self.peekN(1)) |nxt| {
+                                // A lone '[' followed by whitespace/operator/EOF is the
+                                // `test` builtin command word. Otherwise '[' begins a
+                                // glob character class (e.g. [abc]*), or a `[[ ]]`
+                                // pattern like [0-9]+ — lex the whole word so pathname
+                                // expansion / the test evaluator sees the pattern.
                                 if (isOperator(nxt)) {
                                     _ = self.advance();
                                     return self.makeTokenValue(.Word, "[");
@@ -688,12 +692,25 @@ pub const Lexer = struct {
                             }
                         },
                         ']' => {
-                            _ = self.advance();
-                            if (self.peek() == @as(u8, ']')) {
+                            if (self.peekN(1) == @as(u8, ']')) {
+                                const after = self.peekN(2);
+                                if (after == null or !continuesWordAfterQuote(after.?)) {
+                                    _ = self.advance();
+                                    _ = self.advance();
+                                    return self.makeTokenValue(.TestClose, "]]");
+                                }
+                                self.state = .word;
+                            } else if (self.peekN(1)) |nxt| {
+                                if (continuesWordAfterQuote(nxt)) {
+                                    self.state = .word;
+                                } else {
+                                    _ = self.advance();
+                                    return self.makeTokenValue(.Word, "]");
+                                }
+                            } else {
                                 _ = self.advance();
-                                return self.makeTokenValue(.TestClose, "]]");
+                                return self.makeTokenValue(.Word, "]");
                             }
-                            return self.makeTokenValue(.Word, "]");
                         },
                         '>' => {
                             _ = self.advance();

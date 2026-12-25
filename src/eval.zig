@@ -3015,7 +3015,7 @@ fn expandQuotedFields(shell: *Shell, raw: []const u8, out: *std.ArrayList([]cons
         fb.cur.deinit(shell.allocator);
         fb.pat.deinit(shell.allocator);
     }
-    fb.has = true; // a quoted word is a field even when empty
+    if (!quotedListIsEmpty(shell, raw)) fb.has = true;
     try walkWord(&fb, raw, true, false);
     try fb.finish();
 }
@@ -3026,6 +3026,9 @@ fn needsQuoteAwareFields(item: []const u8) bool {
     var i: usize = 0;
     while (std.mem.indexOfPos(u8, item, i, "${")) |at| {
         const end = expansionEnd(item, at);
+        if (expand_mod.parseArrayOp(item[at..end])) |op| {
+            if (!op.is_star) return true;
+        }
         const body = item[at + 2 .. @max(at + 2, end -| 1)];
         if (std.mem.indexOfAny(u8, body, "\"'\\") != null) return true;
         // `${a[@]+word}`: the flat expander gets array set-ness wrong.
@@ -3170,19 +3173,47 @@ fn emitQuotedList(fb: *FieldBuilder, exp: []const u8) !bool {
         }
         return true;
     }
+    if (expand_mod.parseArrayOp(exp)) |op| {
+        if (!op.is_star) {
+            const arr = try expand_mod.expandArrayOp(fb.shell, op);
+            defer arr.deinit(fb.shell.allocator);
+            for (arr.elements, 0..) |elem, k| {
+                if (k > 0) try fb.breakField();
+                try fb.lit(elem, true);
+            }
+            return true;
+        }
+    }
     return false;
 }
 
-/// True when a quoted region is only "$@" / "${a[@]}" with nothing to expand
-/// to: such a region yields no field at all, unlike `""` or `"a$@b"`.
+/// True when a quoted region is only "$@" / "${a[@]}" (or an element-wise
+/// `${a[@]...}` op) with nothing to expand to: such a region yields no field
+/// at all, unlike `""` or `"a$@b"`.
 fn quotedListIsEmpty(shell: *Shell, inner: []const u8) bool {
     if (isQuotedAtParam(inner)) return positionalCount(shell) == 0;
     if (quotedArrayAll(inner)) |name| return (shell.getArrayLen(name) orelse 0) == 0;
+    if (expand_mod.parseArrayOp(inner)) |op| {
+        if (!op.is_star) return expand_mod.arrayOpIsEmpty(shell, op);
+    }
     return false;
 }
 
 fn expandOne(fb: *FieldBuilder, exp: []const u8, quoted: bool) anyerror!void {
     if (quoted and try emitQuotedList(fb, exp)) return;
+    if (!quoted) {
+        if (expand_mod.parseArrayOp(exp)) |op| {
+            if (!op.is_star) {
+                const arr = try expand_mod.expandArrayOp(fb.shell, op);
+                defer arr.deinit(fb.shell.allocator);
+                for (arr.elements, 0..) |elem, k| {
+                    if (k > 0 and fb.has) try fb.finish();
+                    try fb.split(elem);
+                }
+                return;
+            }
+        }
+    }
     if (exp.len > 2 and exp[1] == '{') {
         if (try paramWithOperand(fb, exp[2 .. exp.len - 1], quoted)) return;
     }
@@ -3812,7 +3843,10 @@ fn evaluateTestPrimaryNode(shell: *Shell, operands: []const *const ast.AstNode) 
     // where `!` is folded into the primary rather than a separate unary node).
     var base: usize = 0;
     var negate = false;
-    while (base < args.items.len and std.mem.eql(u8, args.items[base], "!")) {
+    while (base < args.items.len and
+        operands[base].node_type == .word and
+        std.mem.eql(u8, operands[base].value, "!"))
+    {
         negate = !negate;
         base += 1;
     }
@@ -4128,14 +4162,8 @@ fn reAtomLen(pattern: []const u8) usize {
     if (pattern.len == 0) return 0;
     if (pattern[0] == '\\' and pattern.len >= 2) return 1 + glob.decodeUtf8At(pattern, 1).len;
     if (pattern[0] == '[') {
-        var j: usize = 1;
-        if (j < pattern.len and pattern[j] == '^') j += 1;
-        if (j < pattern.len and pattern[j] == ']') j += 1; // ] as first member
-        while (j < pattern.len and pattern[j] != ']') {
-            j += glob.decodeUtf8At(pattern, j).len;
-        }
-        if (j < pattern.len) j += 1; // include closing ]
-        return j;
+        if (glob.findBracketEnd(pattern, 0, false)) |close| return close + 1;
+        return pattern.len;
     }
     return glob.decodeUtf8At(pattern, 0).len;
 }

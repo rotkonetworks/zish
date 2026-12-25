@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const compat = @import("compat.zig");
+const unicode_case = @import("unicode_case.zig");
 
 pub fn expandGlob(allocator: std.mem.Allocator, pattern: []const u8) ![][]const u8 {
     // check if pattern contains glob characters
@@ -251,15 +252,50 @@ pub fn prevUtf8Boundary(s: []const u8, pos: usize) usize {
     return pos - 1;
 }
 
+/// Find the closing `]` for a bracket expression starting at `pattern[open_idx]`,
+/// skipping nested POSIX bracket elements (`[:...:]`, `[. ... .]`, `[= ... =]`).
+/// Supports leading `^` (and `!` when `allow_bang` is true) and leading literal `]`.
+pub fn findBracketEnd(pattern: []const u8, open_idx: usize, allow_bang: bool) ?usize {
+    if (open_idx >= pattern.len or pattern[open_idx] != '[') return null;
+    var j = open_idx + 1;
+    if (j < pattern.len and (pattern[j] == '^' or (allow_bang and pattern[j] == '!'))) j += 1;
+    if (j < pattern.len and pattern[j] == ']') j += 1;
+    while (j < pattern.len) {
+        if (pattern[j] == ']') return j;
+        if (pattern[j] == '[' and j + 1 < pattern.len and
+            (pattern[j + 1] == ':' or pattern[j + 1] == '.' or pattern[j + 1] == '='))
+        {
+            const delim = [2]u8{ pattern[j + 1], ']' };
+            if (std.mem.indexOfPos(u8, pattern, j + 2, &delim)) |k| {
+                j = k + 2;
+                continue;
+            }
+        }
+        j += decodeUtf8At(pattern, j).len;
+    }
+    return null;
+}
+
 /// Match a decoded UTF-8 character against the body of `[...]` (after any
 /// leading `!`/`^` and before the closing `]`). Shared by glob and `=~` regex.
 pub fn matchBracketBody(body: []const u8, negated: bool, ch: Utf8Char) bool {
     var i: usize = 0;
     var matched = false;
     while (i < body.len) {
+        if (body[i] == '[' and i + 1 < body.len and body[i + 1] == ':') {
+            if (std.mem.indexOfPos(u8, body, i + 2, ":]")) |close| {
+                if (ch.valid and unicode_case.matchPosixClass(body[i + 2 .. close], ch.cp)) {
+                    matched = true;
+                    break;
+                }
+                i = close + 2;
+                continue;
+            }
+        }
         const c1 = decodeUtf8At(body, i);
         const next_i = i + c1.len;
-        if (next_i < body.len and body[next_i] == '-' and next_i + 1 < body.len) {
+        const next_is_posix = next_i + 2 < body.len and body[next_i + 1] == '[' and body[next_i + 2] == ':';
+        if (next_i < body.len and body[next_i] == '-' and next_i + 1 < body.len and !next_is_posix) {
             const c2 = decodeUtf8At(body, next_i + 1);
             if (ch.valid and c1.valid and c2.valid and ch.cp >= c1.cp and ch.cp <= c2.cp) {
                 matched = true;
@@ -392,11 +428,8 @@ fn matchGlobImpl(pattern: []const u8, text: []const u8, p_idx: usize, t_idx: usi
         const t = decodeUtf8At(text, t_idx);
         return matchGlobImpl(pattern, text, p_idx + 1, t_idx + t.len);
     } else if (p_char == '[') {
-        // Character class (supports leading `!`/`^` and leading literal `]`).
-        var scan = p_idx + 1;
-        if (scan < pattern.len and (pattern[scan] == '!' or pattern[scan] == '^')) scan += 1;
-        if (scan < pattern.len and pattern[scan] == ']') scan += 1;
-        if (std.mem.indexOfScalarPos(u8, pattern, scan, ']')) |close_idx| {
+        // Character class (supports leading `!`/`^`, leading literal `]`, and POSIX `[:...:]`).
+        if (findBracketEnd(pattern, p_idx, true)) |close_idx| {
             const char_class = pattern[p_idx + 1 .. close_idx];
             const t = decodeUtf8At(text, t_idx);
             if (!matchCharClass(char_class, t)) return false;
@@ -469,6 +502,34 @@ test "matchGlob handles UTF-8 wildcards, classes, escapes, and invalid bytes" {
     try std.testing.expect(!matchGlob("à", "\xe0"));
     try std.testing.expect(!matchGlob("[à]", "\xe0"));
     try std.testing.expect(!matchGlob("[ -ÿ]", "\xe0"));
+}
+
+test "matchGlob handles POSIX character classes" {
+    try std.testing.expect(matchGlob("[[:alpha:]]", "a"));
+    try std.testing.expect(matchGlob("[[:alpha:]]", "é"));
+    try std.testing.expect(matchGlob("[[:alpha:]]", "ก"));
+    try std.testing.expect(!matchGlob("[[:alpha:]]", "5"));
+    try std.testing.expect(matchGlob("[[:digit:]]", "5"));
+    try std.testing.expect(!matchGlob("[[:digit:]]", "a"));
+    try std.testing.expect(matchGlob("[[:alpha:][:digit:]]", "a"));
+    try std.testing.expect(matchGlob("[[:alpha:][:digit:]]", "9"));
+    try std.testing.expect(!matchGlob("[[:alpha:][:digit:]]", "!"));
+    try std.testing.expect(matchGlob("[![:alnum:]]", "!"));
+    try std.testing.expect(!matchGlob("[![:alnum:]]", "a"));
+    try std.testing.expect(matchGlob("[[:alpha:]0-9]", "x"));
+    try std.testing.expect(matchGlob("[[:alpha:]0-9]", "7"));
+    try std.testing.expect(matchGlob("[][:alpha:]]", "]"));
+    try std.testing.expect(matchGlob("[][:alpha:]]", "z"));
+    try std.testing.expect(matchGlob("[[:upper:]]", "É"));
+    try std.testing.expect(!matchGlob("[[:upper:]]", "é"));
+    try std.testing.expect(matchGlob("[[:lower:]]", "é"));
+    try std.testing.expect(!matchGlob("[[:lower:]]", "É"));
+    try std.testing.expect(matchGlob("[[:space:]]", " "));
+    try std.testing.expect(matchGlob("[[:space:]]", "　"));
+    try std.testing.expect(matchGlob("[[:punct:]]", "!"));
+    try std.testing.expect(!matchGlob("[[:punct:]]", "a"));
+    try std.testing.expect(!matchGlob("[[:alpha:]]", "\xe0"));
+    try std.testing.expect(matchGlob("[[:alpha:", "[[:alpha:"));
 }
 
 test "IfsSplitter handles POSIX and multibyte IFS" {
