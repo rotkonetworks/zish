@@ -1314,58 +1314,10 @@ pub const Lexer = struct {
                     }
                     if (ch == '\\') {
                         _ = self.advance();
-                        const e = self.peek() orelse {
-                            self.bufAppend('\\');
-                            continue;
-                        };
-                        switch (e) {
-                            'n' => { self.bufAppend('\n'); _ = self.advance(); },
-                            't' => { self.bufAppend('\t'); _ = self.advance(); },
-                            'r' => { self.bufAppend('\r'); _ = self.advance(); },
-                            'a' => { self.bufAppend(0x07); _ = self.advance(); },
-                            'b' => { self.bufAppend(0x08); _ = self.advance(); },
-                            'f' => { self.bufAppend(0x0C); _ = self.advance(); },
-                            'v' => { self.bufAppend(0x0B); _ = self.advance(); },
-                            'e', 'E' => { self.bufAppend(0x1B); _ = self.advance(); },
-                            '\\' => { self.bufAppend('\\'); _ = self.advance(); },
-                            '\'' => { self.bufAppend('\''); _ = self.advance(); },
-                            '"' => { self.bufAppend('"'); _ = self.advance(); },
-                            '?' => { self.bufAppend('?'); _ = self.advance(); },
-                            'x' => {
-                                _ = self.advance();
-                                var val: u16 = 0;
-                                var digits: u8 = 0;
-                                while (digits < 2) : (digits += 1) {
-                                    const hc = self.peek() orelse break;
-                                    const d = hexDigit(hc) orelse break;
-                                    val = val * 16 + d;
-                                    _ = self.advance();
-                                }
-                                if (digits == 0) {
-                                    self.bufAppend('\\');
-                                    self.bufAppend('x');
-                                } else {
-                                    self.bufAppend(@intCast(val & 0xFF));
-                                }
-                            },
-                            '0'...'7' => {
-                                var val: u16 = 0;
-                                var digits: u8 = 0;
-                                while (digits < 3) : (digits += 1) {
-                                    const oc = self.peek() orelse break;
-                                    if (oc < '0' or oc > '7') break;
-                                    val = val * 8 + (oc - '0');
-                                    _ = self.advance();
-                                }
-                                self.bufAppend(@intCast(val & 0xFF));
-                            },
-                            else => {
-                                // Unknown escape: keep the backslash and the char literally.
-                                self.bufAppend('\\');
-                                self.bufAppend(e);
-                                _ = self.advance();
-                            },
-                        }
+                        const esc = parseEscape(self.input[self.pos..], .dollar_sq);
+                        self.bufAppendSlice(esc.slice());
+                        var k: usize = 0;
+                        while (k < esc.len) : (k += 1) _ = self.advance();
                         continue;
                     }
                     self.bufAppend(ch);
@@ -1573,13 +1525,112 @@ inline fn continuesWordAfterQuote(c: u8) bool {
     return !isOperator(c) or c == '{' or c == '}';
 }
 
-fn hexDigit(c: u8) ?u8 {
-    return switch (c) {
-        '0'...'9' => c - '0',
-        'a'...'f' => c - 'a' + 10,
-        'A'...'F' => c - 'A' + 10,
-        else => null,
-    };
+/// The four escape dialects bash implements. They agree on the common
+/// sequences (\n \t \r \a \b \e \E \f \v \\ \xHH \uHHHH \UHHHHHHHH) and
+/// differ only in the octal form, \c, and \' \" \? — verified against bash 5:
+///   echo -e         octal \0nnn;         \c stops all output;  \' \" \? stay literal
+///   printf format   octal \nnn;          \c stays literal;     \' \" \? drop the backslash
+///   printf %b       octal \0nnn or \nnn; \c stops;             \' \" \? stay literal
+///   dollar_sq ($'') octal \nnn;          \c stays literal;     \' \" \? drop the backslash
+pub const EscapeMode = enum { echo, printf_format, printf_b, dollar_sq };
+
+pub const EscapeResult = struct {
+    bytes: [4]u8 = .{ 0, 0, 0, 0 },
+    byte_len: u3 = 0,
+    len: usize, // input bytes consumed AFTER the backslash
+    stop: bool = false, // \c: suppress all further output
+
+    pub inline fn slice(self: *const EscapeResult) []const u8 {
+        return self.bytes[0..self.byte_len];
+    }
+
+    inline fn single(b: u8, consumed: usize) EscapeResult {
+        return .{ .bytes = .{ b, 0, 0, 0 }, .byte_len = 1, .len = consumed };
+    }
+};
+
+/// Decode one backslash escape. `s` is the text immediately following a
+/// backslash. An unrecognized (or trailing) escape returns {'\\', len=0}:
+/// the caller emits the backslash and continues at the next byte, which
+/// reproduces the input literally — exactly what bash does.
+///
+/// Invalid Unicode scalar values (surrogates U+D800..U+DFFF and >U+10FFFF)
+/// fail closed and stay literal (RFC 3629), diverging from bash's legacy
+/// RFC 2279 / silent-drop encoding.
+///
+/// This is the ONLY escape decoder; $'...', echo (builtin + fast path),
+/// and printf all route through it so the dialects can never drift apart again.
+pub fn parseEscape(s: []const u8, mode: EscapeMode) EscapeResult {
+    const literal = EscapeResult.single('\\', 0);
+    if (s.len == 0) return literal;
+    switch (s[0]) {
+        'n' => return EscapeResult.single('\n', 1),
+        't' => return EscapeResult.single('\t', 1),
+        'r' => return EscapeResult.single('\r', 1),
+        'a' => return EscapeResult.single(0x07, 1),
+        'b' => return EscapeResult.single(0x08, 1),
+        'e', 'E' => return EscapeResult.single(0x1b, 1),
+        'f' => return EscapeResult.single(0x0c, 1),
+        'v' => return EscapeResult.single(0x0b, 1),
+        '\\' => return EscapeResult.single('\\', 1),
+        'c' => return if (mode == .printf_format or mode == .dollar_sq)
+            literal
+        else
+            .{ .len = 1, .stop = true },
+        '\'', '"', '?' => return if (mode == .printf_format or mode == .dollar_sq)
+            EscapeResult.single(s[0], 1)
+        else
+            literal,
+        'x' => {
+            // \xH or \xHH — one or two hex digits, else literal. Overflow wraps
+            // (mod 256), matching bash.
+            var val: u8 = 0;
+            var n: usize = 0;
+            while (n < 2 and 1 + n < s.len) : (n += 1) {
+                const d = std.fmt.charToDigit(s[1 + n], 16) catch break;
+                val = val *% 16 +% d;
+            }
+            if (n == 0) return literal;
+            return EscapeResult.single(val, 1 + n);
+        },
+        'u', 'U' => {
+            // \uH..\uHHHH or \UH..\UHHHHHHHH — up to 4 or 8 hex digits, else literal.
+            const max_digits: usize = if (s[0] == 'u') 4 else 8;
+            var cp: u32 = 0;
+            var n: usize = 0;
+            while (n < max_digits and 1 + n < s.len) : (n += 1) {
+                const d = std.fmt.charToDigit(s[1 + n], 16) catch break;
+                cp = (cp << 4) | d;
+            }
+            if (n == 0 or cp > 0x10FFFF) return literal;
+            var buf: [4]u8 = .{ 0, 0, 0, 0 };
+            const byte_len = std.unicode.utf8Encode(@intCast(cp), &buf) catch return literal;
+            return .{ .bytes = buf, .byte_len = byte_len, .len = 1 + n };
+        },
+        '0'...'7' => {
+            // Octal. The dialects differ only in the leading '0' (see above);
+            // up to 3 value digits either way, wrapping mod 256 like bash.
+            var i: usize = 0;
+            switch (mode) {
+                .echo => {
+                    if (s[0] != '0') return literal;
+                    i = 1;
+                },
+                .printf_b => {
+                    if (s[0] == '0') i = 1;
+                },
+                .printf_format, .dollar_sq => {},
+            }
+            var val: u8 = 0;
+            var n: usize = 0;
+            while (n < 3 and i < s.len and s[i] >= '0' and s[i] <= '7') : (n += 1) {
+                val = val *% 8 +% (s[i] - '0');
+                i += 1;
+            }
+            return EscapeResult.single(val, i);
+        },
+        else => return literal,
+    }
 }
 
 // Fast keyword classification using length-based dispatch
@@ -1642,4 +1693,83 @@ fn classifyWord(word: []const u8) TokenType {
         },
         else => .Word,
     };
+}
+
+test "parseEscape unicode boundaries, caps, and invalid scalars" {
+    const cases = [_]struct { in: []const u8, out: []const u8, consumed: usize }{
+        .{ .in = "u0000", .out = "\x00", .consumed = 5 },
+        .{ .in = "u007f", .out = "\x7f", .consumed = 5 },
+        .{ .in = "u0080", .out = "\xc2\x80", .consumed = 5 },
+        .{ .in = "u07ff", .out = "\xdf\xbf", .consumed = 5 },
+        .{ .in = "u0800", .out = "\xe0\xa0\x80", .consumed = 5 },
+        .{ .in = "u0e01", .out = "ก", .consumed = 5 },
+        .{ .in = "ud7ff", .out = "\xed\x9f\xbf", .consumed = 5 },
+        .{ .in = "ue000", .out = "\xee\x80\x80", .consumed = 5 },
+        .{ .in = "uffff", .out = "\xef\xbf\xbf", .consumed = 5 },
+        .{ .in = "U00010000", .out = "\xf0\x90\x80\x80", .consumed = 9 },
+        .{ .in = "U0001f980", .out = "🦀", .consumed = 9 },
+        .{ .in = "U0010ffff", .out = "\xf4\x8f\xbf\xbf", .consumed = 9 },
+        .{ .in = "u41", .out = "A", .consumed = 3 },
+        .{ .in = "U1f980", .out = "🦀", .consumed = 6 },
+        .{ .in = "u00411", .out = "A", .consumed = 5 },
+        .{ .in = "U000000411", .out = "A", .consumed = 9 },
+        .{ .in = "u", .out = "\\", .consumed = 0 },
+        .{ .in = "uZ", .out = "\\", .consumed = 0 },
+        .{ .in = "U", .out = "\\", .consumed = 0 },
+        .{ .in = "UZ", .out = "\\", .consumed = 0 },
+        .{ .in = "uD800", .out = "\\", .consumed = 0 },
+        .{ .in = "uDFFF", .out = "\\", .consumed = 0 },
+        .{ .in = "U00110000", .out = "\\", .consumed = 0 },
+        .{ .in = "UFFFFFFFF", .out = "\\", .consumed = 0 },
+    };
+    const modes = [_]EscapeMode{ .echo, .printf_format, .printf_b, .dollar_sq };
+    for (modes) |mode| {
+        for (cases) |tc| {
+            const res = parseEscape(tc.in, mode);
+            try std.testing.expectEqualSlices(u8, tc.out, res.slice());
+            try std.testing.expectEqual(tc.consumed, res.len);
+            try std.testing.expect(!res.stop);
+        }
+    }
+}
+
+test "parseEscape mode-specific dialects" {
+    try std.testing.expect(parseEscape("c", .echo).stop);
+    try std.testing.expect(parseEscape("c", .printf_b).stop);
+    try std.testing.expectEqual(@as(usize, 0), parseEscape("c", .printf_format).len);
+    try std.testing.expectEqual(@as(usize, 0), parseEscape("c", .dollar_sq).len);
+
+    try std.testing.expectEqualSlices(u8, "'", parseEscape("'", .printf_format).slice());
+    try std.testing.expectEqualSlices(u8, "'", parseEscape("'", .dollar_sq).slice());
+    try std.testing.expectEqual(@as(usize, 0), parseEscape("'", .echo).len);
+    try std.testing.expectEqual(@as(usize, 0), parseEscape("'", .printf_b).len);
+
+    try std.testing.expectEqualSlices(u8, "\\", parseEscape("101", .echo).slice());
+    try std.testing.expectEqualSlices(u8, "A", parseEscape("0101", .echo).slice());
+    try std.testing.expectEqualSlices(u8, "A", parseEscape("101", .printf_format).slice());
+    try std.testing.expectEqualSlices(u8, "A", parseEscape("101", .printf_b).slice());
+    try std.testing.expectEqualSlices(u8, "A", parseEscape("0101", .printf_b).slice());
+    try std.testing.expectEqualSlices(u8, "A", parseEscape("101", .dollar_sq).slice());
+}
+
+test "Lexer decodes unicode escapes in dollar-single quotes" {
+    const cases = [_]struct { src: []const u8, want: []const u8 }{
+        .{ .src = "$'\\u0e01'", .want = "ก" },
+        .{ .src = "$'\\U0001f980'", .want = "🦀" },
+        .{ .src = "$'\\u41'", .want = "A" },
+        .{ .src = "$'\\u00411'", .want = "A1" },
+        .{ .src = "$'\\u0027'", .want = "'" },
+        .{ .src = "$'\\u'", .want = "\\u" },
+        .{ .src = "$'\\uD800'", .want = "\\uD800" },
+        .{
+            .src = "x$'\\u0024a\\u0001'y",
+            .want = &[_]u8{ 'x', QUOTE_BEGIN, LIT_DOLLAR, 'a', LIT_CTRL, 'A', QUOTE_END, 'y' },
+        },
+    };
+    for (cases) |tc| {
+        var lex = try Lexer.init(tc.src, std.testing.allocator);
+        defer lex.deinit();
+        const tok = try lex.nextToken();
+        try std.testing.expectEqualSlices(u8, tc.want, tok.value);
+    }
 }

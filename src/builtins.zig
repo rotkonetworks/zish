@@ -3,6 +3,7 @@ const std = @import("std");
 const Shell = @import("Shell.zig");
 const ast = @import("ast.zig");
 const argv_mod = @import("argv.zig");
+const lexer = @import("lexer.zig");
 const parser = @import("parser.zig");
 const input_mod = @import("input.zig");
 const BindableAction = input_mod.BindableAction;
@@ -395,7 +396,7 @@ fn writeEscaped(shell: *Shell, s: []const u8) !bool {
         if (s[i] == '\\') {
             const esc = parseEscape(s[i + 1 ..], .echo);
             if (esc.stop) return true;
-            try shell.stdout().writeByte(esc.char);
+            try shell.stdout().writeAll(esc.slice());
             i += 1 + esc.len;
         } else {
             try shell.stdout().writeByte(s[i]);
@@ -451,7 +452,7 @@ fn printfTo(writer: *std.Io.Writer, args: []const []const u8) !u8 {
         while (i < format.len) {
             if (format[i] == '\\') {
                 const escaped = parseEscape(format[i + 1 ..], .printf_format);
-                try writer.writeByte(escaped.char);
+                try writer.writeAll(escaped.slice());
                 i += 1 + escaped.len;
             } else if (format[i] == '%') {
                 var spec = printfParseSpec(format[i..]);
@@ -659,7 +660,7 @@ fn printfFormatArg(writer: anytype, spec: PrintfSpec, arg: []const u8) !bool {
                     const esc = parseEscape(arg[k + 1 ..], .printf_b);
                     if (esc.stop) return true;
                     if (esc.len > 0) {
-                        try writer.writeByte(esc.char);
+                        try writer.writeAll(esc.slice());
                         k += 1 + esc.len;
                         continue;
                     }
@@ -734,85 +735,11 @@ fn printfFormatArg(writer: anytype, spec: PrintfSpec, arg: []const u8) !bool {
     return false;
 }
 
-/// The three escape dialects bash implements. They agree on the common
-/// sequences (\n \t \r \a \b \e \E \f \v \\ \xHH) and differ only in the octal
-/// form, \c, and \' \" \? — verified against bash 5 byte-for-byte:
-///   echo -e         octal \0nnn;  \c stops all output;  \' \" \? stay literal
-///   printf format   octal \nnn;   \c stays literal;     \' \" \? drop the backslash
-///   printf %b       octal \0nnn or \nnn; \c stops;      \' \" \? stay literal
-pub const EscapeMode = enum { echo, printf_format, printf_b };
-
-pub const EscapeResult = struct {
-    char: u8,
-    len: usize, // input bytes consumed AFTER the backslash
-    stop: bool = false, // \c: suppress all further output
-};
-
-/// Decode one backslash escape. `s` is the text immediately following a
-/// backslash. An unrecognized (or trailing) escape returns {char='\\', len=0}:
-/// the caller emits the backslash and continues at the next byte, which
-/// reproduces the input literally — exactly what bash does.
-///
-/// This is the ONLY escape decoder; echo (builtin + fast path) and printf all
-/// route through it so the dialects can never drift apart again.
-pub fn parseEscape(s: []const u8, mode: EscapeMode) EscapeResult {
-    const literal: EscapeResult = .{ .char = '\\', .len = 0 };
-    if (s.len == 0) return literal;
-    switch (s[0]) {
-        'n' => return .{ .char = '\n', .len = 1 },
-        't' => return .{ .char = '\t', .len = 1 },
-        'r' => return .{ .char = '\r', .len = 1 },
-        'a' => return .{ .char = 0x07, .len = 1 },
-        'b' => return .{ .char = 0x08, .len = 1 },
-        'e', 'E' => return .{ .char = 0x1b, .len = 1 },
-        'f' => return .{ .char = 0x0c, .len = 1 },
-        'v' => return .{ .char = 0x0b, .len = 1 },
-        '\\' => return .{ .char = '\\', .len = 1 },
-        'c' => return if (mode == .printf_format)
-            literal
-        else
-            .{ .char = 0, .len = 1, .stop = true },
-        '\'', '"', '?' => return if (mode == .printf_format)
-            .{ .char = s[0], .len = 1 }
-        else
-            literal,
-        'x' => {
-            // \xH or \xHH — one or two hex digits, else literal. Overflow wraps
-            // (mod 256), matching bash.
-            var val: u8 = 0;
-            var n: usize = 0;
-            while (n < 2 and 1 + n < s.len) : (n += 1) {
-                const d = std.fmt.charToDigit(s[1 + n], 16) catch break;
-                val = val *% 16 +% d;
-            }
-            if (n == 0) return literal;
-            return .{ .char = val, .len = 1 + n };
-        },
-        '0'...'7' => {
-            // Octal. The dialects differ only in the leading '0' (see above);
-            // up to 3 value digits either way, wrapping mod 256 like bash.
-            var i: usize = 0;
-            switch (mode) {
-                .echo => {
-                    if (s[0] != '0') return literal;
-                    i = 1;
-                },
-                .printf_b => {
-                    if (s[0] == '0') i = 1;
-                },
-                .printf_format => {},
-            }
-            var val: u8 = 0;
-            var n: usize = 0;
-            while (n < 3 and i < s.len and s[i] >= '0' and s[i] <= '7') : (n += 1) {
-                val = val *% 8 +% (s[i] - '0');
-                i += 1;
-            }
-            return .{ .char = val, .len = i };
-        },
-        else => return literal,
-    }
-}
+// Re-export the single escape decoder from lexer.zig so $'...', echo, and
+// printf share one owner and cannot drift apart.
+pub const EscapeMode = lexer.EscapeMode;
+pub const EscapeResult = lexer.EscapeResult;
+pub const parseEscape = lexer.parseEscape;
 
 // One owner for delimiter-terminated reads from an fd — backs both `read` and
 // `mapfile`. It over-reads a block and serves lines out of it (bash's strategy:
