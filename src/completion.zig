@@ -5,6 +5,7 @@ const Shell = @import("Shell.zig");
 const tty = @import("tty.zig");
 const git = @import("git.zig");
 const editor = @import("editor.zig");
+const unicode = @import("unicode.zig");
 const input_mod = @import("input.zig");
 const keywords = @import("keywords.zig");
 const hist = @import("history.zig");
@@ -2218,6 +2219,57 @@ fn extractFlagDescription(text: []const u8, flag_end: usize) []const u8 {
     return text[desc_start..end];
 }
 
+fn sanitizedDisplayWidth(s: []const u8) usize {
+    var i: usize = 0;
+    var cols: usize = 0;
+    while (i < s.len) {
+        if (s[i] < 0x20 or s[i] == 0x7f) {
+            cols += 1;
+            i += 1;
+            continue;
+        }
+        const cl = unicode.nextCluster(s, i);
+        cols += cl.width;
+        i += cl.byte_len;
+    }
+    return cols;
+}
+
+/// Write `s` with C0/DEL control bytes (including \n, \r, \t, ESC) replaced
+/// by '?', truncated to at most `max_cols` display columns (with trailing '~'
+/// when truncated). Returns the number of display columns written.
+fn writeSanitizedTruncated(writer: anytype, s: []const u8, max_cols: usize) !usize {
+    if (max_cols == 0) return 0;
+    const full_w = sanitizedDisplayWidth(s);
+    const truncated = max_cols > 1 and full_w > max_cols;
+    const limit = if (truncated) max_cols - 1 else max_cols;
+    var i: usize = 0;
+    var cols: usize = 0;
+    while (i < s.len) {
+        if (s[i] < 0x20 or s[i] == 0x7f) {
+            if (cols + 1 > limit) break;
+            try writer.writeByte('?');
+            cols += 1;
+            i += 1;
+            continue;
+        }
+        const cl = unicode.nextCluster(s, i);
+        if (cl.width > 0 and cols + cl.width > limit) break;
+        if (cols == 0 and cl.width == 0) {
+            i += cl.byte_len;
+            continue;
+        }
+        try writer.writeAll(s[i .. i + cl.byte_len]);
+        cols += cl.width;
+        i += cl.byte_len;
+    }
+    if (truncated) {
+        try writer.writeByte('~');
+        cols += 1;
+    }
+    return cols;
+}
+
 /// Show flag completions with descriptions in single-column layout
 fn showFlagCompletionsWithDesc(self: *Shell, matches: *std.ArrayList([]const u8), match_indices: []const usize, word_result: WordResult, pattern: []const u8) !bool {
     if (matches.items.len == 0) return false;
@@ -2253,10 +2305,11 @@ fn showFlagCompletionsWithDesc(self: *Shell, matches: *std.ArrayList([]const u8)
     }
     try self.stdout().writeByte('\n');
 
-    // find max flag length for alignment
+    // find max flag display width for alignment
     var max_flag_len: usize = 0;
     for (matches.items) |m| {
-        if (m.len > max_flag_len) max_flag_len = m.len;
+        const w = sanitizedDisplayWidth(m);
+        if (w > max_flag_len) max_flag_len = w;
     }
     max_flag_len = @min(max_flag_len, 25);
 
@@ -2276,20 +2329,17 @@ fn showFlagCompletionsWithDesc(self: *Shell, matches: *std.ArrayList([]const u8)
         const desc_len = self.cache.flag_desc_lens[cache_idx];
         const desc = if (desc_len > 0) self.cache.flag_desc_buf[self.cache.flag_desc_offsets[cache_idx] .. self.cache.flag_desc_offsets[cache_idx] + desc_len] else "";
 
-        const display_flag = if (flag.len > 25) flag[0..24] else flag;
         const is_selected = idx == self.completion.index;
 
         if (is_selected) {
             try self.stdout().print("{f}", .{tty.Style.reverse});
         }
-        try self.stdout().print("{s}", .{display_flag});
-        if (flag.len > 25) try self.stdout().writeByte('~');
+        const actual_len = try writeSanitizedTruncated(self.stdout(), flag, 25);
         if (is_selected) {
             try self.stdout().print("{f}", .{tty.Style.reset});
         }
 
         // pad to alignment column
-        const actual_len = if (flag.len > 25) @as(usize, 25) else flag.len;
         const padding = if (max_flag_len + 2 > actual_len) max_flag_len + 2 - actual_len else 1;
         var p: usize = 0;
         while (p < padding) : (p += 1) try self.stdout().writeByte(' ');
@@ -2297,8 +2347,9 @@ fn showFlagCompletionsWithDesc(self: *Shell, matches: *std.ArrayList([]const u8)
         // description in dim
         if (desc.len > 0) {
             const max_desc = if (term_width > max_flag_len + 4) term_width - max_flag_len - 4 else 20;
-            const show_desc = if (desc.len > max_desc) desc[0..max_desc] else desc;
-            try self.stdout().print("\x1b[2m{s}\x1b[22m", .{show_desc});
+            try self.stdout().writeAll("\x1b[2m");
+            _ = try writeSanitizedTruncated(self.stdout(), desc, max_desc);
+            try self.stdout().writeAll("\x1b[22m");
         }
         try self.stdout().writeByte('\n');
         lines_emitted += 1;
@@ -2684,11 +2735,15 @@ pub fn displayCompletions(self: *Shell) !void {
 
         const end_idx = @min(start_idx + items_to_show, self.completion.matches.items.len);
 
+        const narrow_max = @max(@as(usize, 1), term_width -| 1);
         for (self.completion.matches.items[start_idx..end_idx], start_idx..) |match, mi| {
             if (mi == self.completion.index and self.completion.index < self.completion.matches.items.len) {
-                try self.stdout().print("{f}{s}{f}\r\n", .{ tty.Style.reverse, match, tty.Style.reset });
+                try self.stdout().print("{f}", .{tty.Style.reverse});
+                _ = try writeSanitizedTruncated(self.stdout(), match, narrow_max);
+                try self.stdout().print("{f}\r\n", .{tty.Style.reset});
             } else {
-                try self.stdout().print("{s}\r\n", .{match});
+                _ = try writeSanitizedTruncated(self.stdout(), match, narrow_max);
+                try self.stdout().writeAll("\r\n");
             }
             lines_emitted += 1;
         }
@@ -2722,7 +2777,7 @@ pub fn displayCompletions(self: *Shell) !void {
     const max_item_width: usize = 30;
     var max_len: usize = 0;
     for (self.completion.matches.items) |match| {
-        const display_len = @min(match.len, max_item_width);
+        const display_len = @min(sanitizedDisplayWidth(match), max_item_width);
         if (display_len > max_len) max_len = display_len;
     }
     const col_width = max_len + 2;
@@ -2753,20 +2808,16 @@ pub fn displayCompletions(self: *Shell) !void {
     var col_pos: usize = 0;
 
     for (self.completion.matches.items[start_item..end_item], start_item..) |match, i| {
-        const display_name = if (max_item_width > 1 and match.len > max_item_width) match[0 .. max_item_width - 1] else match;
-        const truncated = max_item_width > 0 and match.len > max_item_width;
-
+        var actual_len: usize = 0;
         if (i == self.completion.index and self.completion.index < self.completion.matches.items.len) {
-            try self.stdout().print("{f}{s}", .{ tty.Style.reverse, display_name });
-            if (truncated) try self.stdout().writeByte('~');
+            try self.stdout().print("{f}", .{tty.Style.reverse});
+            actual_len = try writeSanitizedTruncated(self.stdout(), match, max_item_width);
             try self.stdout().print("{f}", .{tty.Style.reset});
         } else {
-            try self.stdout().print("{s}", .{display_name});
-            if (truncated) try self.stdout().writeByte('~');
+            actual_len = try writeSanitizedTruncated(self.stdout(), match, max_item_width);
         }
 
-        const actual_len = if (truncated) max_item_width else match.len;
-        const padding = col_width - actual_len;
+        const padding = col_width -| actual_len;
         var j: usize = 0;
         while (j < padding) : (j += 1) try self.stdout().writeByte(' ');
 

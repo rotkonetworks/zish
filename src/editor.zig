@@ -5,6 +5,7 @@ const std = @import("std");
 const compat = @import("compat.zig");
 const keywords = @import("keywords.zig");
 const render_pipeline = @import("render_pipeline.zig");
+const unicode = @import("unicode.zig");
 
 // ANSI color codes
 pub const Color = struct {
@@ -36,73 +37,11 @@ const Snapshot = struct {
     cursor: u16 = 0,
 };
 
-/// Byte length of the UTF-8 sequence starting at `pos`. Returns 0 at end of
-/// slice and 1 for any invalid, truncated, overlong, surrogate, or out-of-range
-/// sequence (strict RFC 3629) so callers always make forward progress and never
-/// swallow following bytes.
-pub fn utf8CharLen(text: []const u8, pos: usize) usize {
-    if (pos >= text.len) return 0;
-    const b0 = text[pos];
-    if (b0 < 0x80) return 1;
-    const expected: usize = std.unicode.utf8ByteSequenceLength(b0) catch return 1;
-    if (pos + expected > text.len) return 1;
-    _ = std.unicode.utf8Decode(text[pos .. pos + expected]) catch return 1;
-    return expected;
-}
-
-/// Start byte index of the UTF-8 character immediately before `pos`.
-pub fn utf8PrevChar(text: []const u8, pos: usize) usize {
-    if (pos == 0) return 0;
-    const end = @min(pos, text.len);
-    var i = end - 1;
-    var cont: usize = 0;
-    while (i > 0 and cont < 3 and (text[i] & 0xC0) == 0x80) {
-        i -= 1;
-        cont += 1;
-    }
-    if (cont > 0 and utf8CharLen(text, i) == end - i) return i;
-    return end - 1;
-}
-
-/// Start byte index of the UTF-8 character immediately after `pos`.
-pub fn utf8NextChar(text: []const u8, pos: usize) usize {
-    if (pos >= text.len) return text.len;
-    return pos + utf8CharLen(text, pos);
-}
-
-/// Snap `idx` down to the start of the UTF-8 character containing it.
-/// Valid boundaries (0, len, ASCII, valid lead bytes, orphan continuations)
-/// are returned unchanged.
-pub fn utf8FloorBoundary(text: []const u8, idx: usize) usize {
-    const clamped = @min(idx, text.len);
-    if (clamped == 0 or clamped == text.len) return clamped;
-    if ((text[clamped] & 0xC0) != 0x80) return clamped;
-    var i = clamped;
-    var steps: usize = 0;
-    while (i > 0 and steps < 4 and (text[i] & 0xC0) == 0x80) {
-        i -= 1;
-        steps += 1;
-    }
-    if (i < clamped) {
-        if (i + utf8CharLen(text, i) > clamped) return i;
-        if (text[i] >= 0xC2 and text[i] <= 0xF4) {
-            const expected: usize = std.unicode.utf8ByteSequenceLength(text[i]) catch return clamped;
-            if (i + expected > clamped and i + expected > text.len) return i;
-        }
-    }
-    return clamped;
-}
-
-/// Number of UTF-8 characters (with malformed bytes counted as 1 each) in `text`.
-pub fn utf8CodepointCount(text: []const u8) usize {
-    var i: usize = 0;
-    var count: usize = 0;
-    while (i < text.len) {
-        i += utf8CharLen(text, i);
-        count += 1;
-    }
-    return count;
-}
+pub const utf8CharLen = unicode.utf8CharLen;
+pub const utf8PrevChar = unicode.utf8PrevChar;
+pub const utf8NextChar = unicode.utf8NextChar;
+pub const utf8FloorBoundary = unicode.utf8FloorBoundary;
+pub const utf8CodepointCount = unicode.utf8CodepointCount;
 
 /// pure text buffer - no rendering logic
 pub const EditBuffer = struct {
@@ -399,6 +338,99 @@ pub const EditBuffer = struct {
     }
 };
 
+/// Single owner for terminal row/col/deferred-wrap tracking across cursor
+/// calculation, content emission, and ghost-text emission.
+pub const PosTracker = struct {
+    row: u16 = 0,
+    col: u16 = 0,
+    via_newline: bool = false,
+
+    pub fn newline(self: *PosTracker, cont_marker_len: u16) void {
+        if (!(self.col == 0 and self.row > 0 and !self.via_newline)) {
+            self.row += 1;
+        }
+        self.col = cont_marker_len;
+        self.via_newline = true;
+    }
+
+    pub fn tab(self: *PosTracker, w: u16) void {
+        if (self.col == 0 and self.row > 0 and !self.via_newline) {
+            self.row -= 1;
+            if (w > 0) self.col = w - 1;
+            return;
+        }
+        const next_col: u32 = ((@as(u32, self.col) / 8) + 1) * 8;
+        if (w > 0 and next_col >= w) {
+            self.col = w - 1;
+        } else {
+            self.col = @intCast(@min(next_col, std.math.maxInt(u16)));
+        }
+        self.via_newline = false;
+    }
+
+    pub fn advancePrompt(self: *PosTracker, s: []const u8, w: u16) void {
+        var i: usize = 0;
+        while (i < s.len) {
+            const c = s[i];
+            if (c == 0x1b) {
+                i = unicode.skipEscape(s, i);
+                continue;
+            }
+            if (c == '\n') {
+                self.newline(0);
+                i += 1;
+                continue;
+            }
+            if (c == '\r') {
+                if (self.col == 0 and self.row > 0 and !self.via_newline) {
+                    self.row -= 1;
+                }
+                self.col = 0;
+                self.via_newline = true;
+                i += 1;
+                continue;
+            }
+            if (c == '\t') {
+                self.tab(w);
+                i += 1;
+                continue;
+            }
+            const cl = unicode.nextCluster(s, i);
+            self.advance(cl.width, w);
+            i += cl.byte_len;
+        }
+    }
+
+    pub fn advance(self: *PosTracker, cw: u2, w: u16) void {
+        if (cw == 0) return;
+        if (w == 0) {
+            self.col +|= cw;
+            self.via_newline = false;
+            return;
+        }
+        const col_w: u32 = @as(u32, self.col) + cw;
+        if (cw > 1 and col_w > w and self.col > 0) {
+            // Wide glyph cannot fit in the 1 remaining cell: terminal leaves
+            // the last cell blank, wraps, and draws the glyph at col 0..cw.
+            self.row +|= 1;
+            self.col = cw;
+            self.via_newline = false;
+            if (self.col >= w) {
+                self.row +|= 1;
+                self.col = 0;
+            }
+            return;
+        }
+        self.via_newline = false;
+        if (col_w >= w) {
+            self.row +|= 1;
+            self.col = 0;
+        } else {
+            self.col = @intCast(col_w);
+        }
+    }
+};
+
 /// terminal output state
 pub const TermState = struct {
     row: u16 = 0, // cursor row relative to prompt
@@ -415,6 +447,7 @@ pub const SyntaxHighlighter = struct {
     word_len: u8 = 0,
     at_line_start: bool = true,
     first_word: bool = true,
+    dq_after_dollar: bool = false,
 
     const State = enum {
         normal,
@@ -427,6 +460,49 @@ pub const SyntaxHighlighter = struct {
     };
 
     const Self = @This();
+
+    pub fn feedChar(self: *Self, out: *TermView, bytes: []const u8) void {
+        if (bytes.len == 0) return;
+        if (bytes.len == 1) {
+            self.feed(out, bytes[0]);
+            return;
+        }
+        // Emit multibyte UTF-8 sequences atomically so no ANSI code can ever
+        // land between lead and continuation bytes.
+        switch (self.state) {
+            .normal => {
+                _ = out.emit(bytes);
+                self.at_line_start = false;
+            },
+            .word => {
+                self.flushWord(out);
+                self.state = .normal;
+                _ = out.emit(bytes);
+                self.at_line_start = false;
+            },
+            .string_sq, .comment => {
+                _ = out.emit(bytes);
+            },
+            .string_dq => {
+                if (self.dq_after_dollar) {
+                    _ = out.emit(Color.green);
+                    self.dq_after_dollar = false;
+                }
+                _ = out.emit(bytes);
+            },
+            .variable => {
+                _ = out.emit(Color.reset);
+                self.state = .normal;
+                _ = out.emit(bytes);
+                self.at_line_start = false;
+            },
+            .escape => {
+                _ = out.emit(bytes);
+                _ = out.emit(Color.reset);
+                self.state = .normal;
+            },
+        }
+    }
 
     pub fn feed(self: *Self, out: *TermView, c: u8) void {
         switch (self.state) {
@@ -454,6 +530,7 @@ pub const SyntaxHighlighter = struct {
             },
             '"' => {
                 self.state = .string_dq;
+                self.dq_after_dollar = false;
                 _ = out.emit(Color.green);
                 _ = out.emitByte(c);
             },
@@ -530,13 +607,17 @@ pub const SyntaxHighlighter = struct {
         if (c == '$') {
             _ = out.emit(Color.cyan);
             _ = out.emitByte(c);
-            // stay in string_dq but show variable color briefly
+            self.dq_after_dollar = true;
         } else {
-            if (c != '"') _ = out.emit(Color.green); // restore string color
+            if (c != '"' and self.dq_after_dollar) {
+                _ = out.emit(Color.green);
+                self.dq_after_dollar = false;
+            }
             _ = out.emitByte(c);
             if (c == '"') {
                 _ = out.emit(Color.reset);
                 self.state = .normal;
+                self.dq_after_dollar = false;
             }
         }
     }
@@ -711,38 +792,42 @@ pub const TermView = struct {
         // selectable-excludable and would land in copied text.
         const cont_marker_len: u16 = 0;
 
-        // When the prompt is wider than the terminal it is truncated on emit to
-        // (w-4) visible chars + ".. " (see the prompt-emit branch below), so it
-        // occupies that many columns on screen, NOT prompt_visible_len. Seed the
-        // position trackers with the on-screen width or the wrap math is off by
-        // (prompt_visible_len - effective) columns — a horizontal desync in
-        // narrow windows.
-        const effective_prompt_vis: u16 = if (w > 0 and prompt_visible_len >= w)
-            (w -| 4) + 3
+        // When a single-line prompt is wider than the terminal it is truncated
+        // on emit to (w-4) visible cols + ".. " (or a shortened ".. " suffix
+        // when w <= 3). Multi-line prompts are not truncated; their exact
+        // ending (row, col, via_newline) is tracked across all lines.
+        const is_multiline_prompt = std.mem.indexOfAny(u8, prompt, "\n\r") != null;
+        const truncated_prompt = !is_multiline_prompt and w > 0 and prompt_visible_len >= w;
+        const prompt_trunc = if (truncated_prompt and w >= 4)
+            unicode.truncateAnsiPrefix(prompt, w - 4)
         else
-            prompt_visible_len;
+            unicode.WidthPrefix{ .byte_len = prompt.len, .cols = prompt_visible_len };
+        var prompt_pos = PosTracker{};
+        if (truncated_prompt) {
+            prompt_pos.col = if (w <= 3) w -| 1 else @intCast(prompt_trunc.cols + 3);
+        } else if (is_multiline_prompt or std.mem.indexOfScalar(u8, prompt, '\t') != null) {
+            prompt_pos.advancePrompt(prompt, w);
+        } else {
+            prompt_pos.col = prompt_visible_len;
+        }
 
         // compute cursor position in content
-        var cursor_row: u16 = 0;
-        var cursor_col: u16 = effective_prompt_vis;
-        // Whether the cursor's current row was reached by a hard '\n' (not a
-        // width-wrap). A col-0 position from a newline is a real terminal row;
-        // one from a wrap is the deferred-wrap phantom (physical cursor still on
-        // the row above at col=width). positionCursor must not correct the former.
-        var cursor_via_newline = false;
-
-        for (text[0..buf.cursor]) |c| {
-            if (c == '\n') {
-                cursor_row += 1;
-                cursor_col = cont_marker_len;
-                cursor_via_newline = true;
+        var cursor_pos = prompt_pos;
+        const cursor_slice = text[0..buf.cursor];
+        var ci: usize = 0;
+        while (ci < cursor_slice.len) {
+            if (cursor_slice[ci] == '\n') {
+                cursor_pos.newline(cont_marker_len);
+                ci += 1;
+            } else if (cursor_slice[ci] == '\t') {
+                const spaces: u16 = 8 - (cursor_pos.col % 8);
+                var sp: u16 = 0;
+                while (sp < spaces) : (sp += 1) cursor_pos.advance(1, w);
+                ci += 1;
             } else {
-                cursor_col += 1;
-                if (w > 0 and cursor_col >= w) {
-                    cursor_row += 1;
-                    cursor_col = 0;
-                    cursor_via_newline = false;
-                }
+                const cl = unicode.nextCluster(cursor_slice, ci);
+                cursor_pos.advance(cl.width, w);
+                ci += cl.byte_len;
             }
         }
 
@@ -762,63 +847,54 @@ pub const TermView = struct {
         // clear from start of our region to end of screen
         _ = self.emit("\x1b[J");
 
-        // emit prompt — truncate if wider than terminal
-        if (w > 0 and prompt_visible_len >= w) {
-            const max_vis = w -| 4;
-            var vis: u16 = 0;
-            var byte_pos: usize = 0;
-            var in_esc = false;
-            while (byte_pos < prompt.len and vis < max_vis) {
-                if (prompt[byte_pos] == 0x1b) {
-                    in_esc = true;
-                } else if (in_esc) {
-                    if ((prompt[byte_pos] >= 'A' and prompt[byte_pos] <= 'Z') or (prompt[byte_pos] >= 'a' and prompt[byte_pos] <= 'z')) in_esc = false;
-                } else {
-                    vis += 1;
-                }
-                byte_pos += 1;
+        // emit prompt — truncate if single-line and wider than terminal
+        if (truncated_prompt) {
+            if (w <= 3) {
+                _ = self.emit("\x1b[0m");
+                _ = self.emit(".. "[0 .. w -| 1]);
+            } else {
+                _ = self.emit(prompt[0..prompt_trunc.byte_len]);
+                _ = self.emit("\x1b[0m.. ");
             }
-            while (in_esc and byte_pos < prompt.len) {
-                if ((prompt[byte_pos] >= 'A' and prompt[byte_pos] <= 'Z') or (prompt[byte_pos] >= 'a' and prompt[byte_pos] <= 'z')) in_esc = false;
-                byte_pos += 1;
-            }
-            _ = self.emit(prompt[0..byte_pos]);
-            _ = self.emit("\x1b[0m.. ");
         } else {
             _ = self.emit(prompt);
         }
 
-        // track rendering position as we emit (seed with the on-screen prompt
-        // width, matching cursor_col above — see effective_prompt_vis note)
-        var render_row: u16 = 0;
-        var render_col: u16 = effective_prompt_vis;
-        var render_via_newline = false; // see cursor_via_newline above
+        // track rendering position as we emit (seeded identically to cursor_pos)
+        var render_pos = prompt_pos;
 
         // emit content with syntax highlighting and continuation markers
         var hl = SyntaxHighlighter{};
-        for (text) |c| {
+        var ti: usize = 0;
+        while (ti < text.len) {
             // flush buffer if getting full (leave room for escape sequences)
             if (self.out_len > RENDER_BUF_SIZE - 256) {
                 try self.flush();
             }
-            if (c == '\n') {
+            if (text[ti] == '\n') {
                 hl.flushWord(self);
                 _ = self.emit(Color.reset);
                 self.clearToEOL();
                 _ = self.emitByte('\n');
                 hl.at_line_start = true;
                 hl.first_word = true;
-                render_row += 1;
-                render_col = cont_marker_len;
-                render_via_newline = true;
-            } else {
-                hl.feed(self, c);
-                render_col += 1;
-                if (w > 0 and render_col >= w) {
-                    render_row += 1;
-                    render_col = 0;
-                    render_via_newline = false;
+                render_pos.newline(cont_marker_len);
+                ti += 1;
+            } else if (text[ti] == '\t') {
+                hl.flushWord(self);
+                const spaces: u16 = 8 - (render_pos.col % 8);
+                var sp: u16 = 0;
+                while (sp < spaces) : (sp += 1) {
+                    if (self.out_len > RENDER_BUF_SIZE - 256) try self.flush();
+                    _ = self.emitByte(' ');
+                    render_pos.advance(1, w);
                 }
+                ti += 1;
+            } else {
+                const cl = unicode.nextCluster(text, ti);
+                hl.feedChar(self, text[ti .. ti + cl.byte_len]);
+                render_pos.advance(cl.width, w);
+                ti += cl.byte_len;
             }
         }
         hl.flushWord(self);
@@ -837,30 +913,10 @@ pub const TermView = struct {
 
             // left: completes the token you're typing
             _ = self.emit(Color.cyan);
-            for (self.ghost_text[0..ghost_match_len]) |c| {
-                if (self.out_len > RENDER_BUF_SIZE - 64) break;
-                if (c == '\n') break;
-                _ = self.emitByte(c);
-                render_col += 1;
-                if (w > 0 and render_col >= w) {
-                    render_row += 1;
-                    render_col = 0;
-                    render_via_newline = false;
-                }
-            }
+            self.emitGhostRun(self.ghost_text[0..ghost_match_len], &render_pos, w);
             // right: future (italic = placeholder, never reads as committed)
             _ = self.emit("\x1b[3;90m");
-            for (self.ghost_text[ghost_match_len..]) |c| {
-                if (self.out_len > RENDER_BUF_SIZE - 64) break;
-                if (c == '\n') break;
-                _ = self.emitByte(c);
-                render_col += 1;
-                if (w > 0 and render_col >= w) {
-                    render_row += 1;
-                    render_col = 0;
-                    render_via_newline = false;
-                }
-            }
+            self.emitGhostRun(self.ghost_text[ghost_match_len..], &render_pos, w);
             _ = self.emit(Color.reset);
         }
 
@@ -871,23 +927,46 @@ pub const TermView = struct {
         // Isolated in render_pipeline.zig with regression tests — do not inline.
         render_pipeline.positionCursor(
             self,
-            render_row,
-            render_col,
-            cursor_row,
-            cursor_col,
+            render_pos.row,
+            render_pos.col,
+            cursor_pos.row,
+            cursor_pos.col,
             buf.cursor == buf.len,
             w,
             hash,
             buf.cursor,
-            render_via_newline,
-            cursor_via_newline,
+            render_pos.via_newline,
+            cursor_pos.via_newline,
         );
 
         // Optional render trace for debugging the small-window blank bug.
         // Gated on $ZISH_RENDER_LOG (path). Zero cost when unset.
-        debugLogRender(self, w, render_row, render_col, cursor_row, cursor_col, buf.len, buf.cursor);
+        debugLogRender(self, w, render_pos.row, render_pos.col, cursor_pos.row, cursor_pos.col, buf.len, buf.cursor);
 
         try self.flush();
+    }
+
+    fn emitGhostRun(self: *Self, s: []const u8, pos: *PosTracker, w: u16) void {
+        var i: usize = 0;
+        while (i < s.len) {
+            if (s[i] == '\n') break;
+            if (s[i] == '\t') {
+                const spaces: u16 = 8 - (pos.col % 8);
+                if (self.out_len + spaces > RENDER_BUF_SIZE - 64) break;
+                var sp: u16 = 0;
+                while (sp < spaces) : (sp += 1) {
+                    _ = self.emitByte(' ');
+                    pos.advance(1, w);
+                }
+                i += 1;
+                continue;
+            }
+            const cl = unicode.nextCluster(s, i);
+            if (self.out_len + cl.byte_len > RENDER_BUF_SIZE - 64) break;
+            _ = self.emit(s[i .. i + cl.byte_len]);
+            pos.advance(cl.width, w);
+            i += cl.byte_len;
+        }
     }
 
     fn debugLogRender(self: *Self, w: u16, render_row: u16, render_col: u16, cursor_row: u16, cursor_col: u16, blen: u16, cur: u16) void {
@@ -992,47 +1071,54 @@ test "EditBuffer undo preserves cursor" {
     try std.testing.expectEqual(@as(u16, 1), buf.cursor);
 }
 
-test "utf8 boundary helpers handle valid and malformed sequences" {
-    const sample = "aéก🦀";
-    try std.testing.expectEqual(@as(usize, 1), utf8CharLen(sample, 0));
-    try std.testing.expectEqual(@as(usize, 2), utf8CharLen(sample, 1));
-    try std.testing.expectEqual(@as(usize, 3), utf8CharLen(sample, 3));
-    try std.testing.expectEqual(@as(usize, 4), utf8CharLen(sample, 6));
-    try std.testing.expectEqual(@as(usize, 0), utf8CharLen(sample, sample.len));
+test "PosTracker handles ASCII, wide-char wrap, combining marks, and newlines" {
+    var p = PosTracker{};
+    p.advance(1, 10);
+    try std.testing.expectEqual(@as(u16, 0), p.row);
+    try std.testing.expectEqual(@as(u16, 1), p.col);
 
-    try std.testing.expectEqual(@as(usize, 1), utf8NextChar(sample, 0));
-    try std.testing.expectEqual(@as(usize, 3), utf8NextChar(sample, 1));
-    try std.testing.expectEqual(@as(usize, 6), utf8NextChar(sample, 3));
-    try std.testing.expectEqual(@as(usize, 10), utf8NextChar(sample, 6));
-    try std.testing.expectEqual(@as(usize, 10), utf8NextChar(sample, 10));
+    // Exact fill with width-2 glyph enters deferred wrap.
+    p = .{ .row = 0, .col = 8 };
+    p.advance(2, 10);
+    try std.testing.expectEqual(@as(u16, 1), p.row);
+    try std.testing.expectEqual(@as(u16, 0), p.col);
+    try std.testing.expect(!p.via_newline);
 
-    try std.testing.expectEqual(@as(usize, 6), utf8PrevChar(sample, 10));
-    try std.testing.expectEqual(@as(usize, 3), utf8PrevChar(sample, 6));
-    try std.testing.expectEqual(@as(usize, 1), utf8PrevChar(sample, 3));
-    try std.testing.expectEqual(@as(usize, 0), utf8PrevChar(sample, 1));
-    try std.testing.expectEqual(@as(usize, 0), utf8PrevChar(sample, 0));
+    // Zero-width combining mark preserves deferred-wrap state.
+    p.advance(0, 10);
+    try std.testing.expectEqual(@as(u16, 1), p.row);
+    try std.testing.expectEqual(@as(u16, 0), p.col);
+    try std.testing.expect(!p.via_newline);
 
-    try std.testing.expectEqual(@as(usize, 1), utf8FloorBoundary(sample, 2));
-    try std.testing.expectEqual(@as(usize, 3), utf8FloorBoundary(sample, 4));
-    try std.testing.expectEqual(@as(usize, 3), utf8FloorBoundary(sample, 5));
-    try std.testing.expectEqual(@as(usize, 6), utf8FloorBoundary(sample, 9));
-    try std.testing.expectEqual(@as(usize, 4), utf8CodepointCount(sample));
+    // Wide glyph with only 1 cell left wraps to next row occupying cols 0..2.
+    p = .{ .row = 0, .col = 9 };
+    p.advance(2, 10);
+    try std.testing.expectEqual(@as(u16, 1), p.row);
+    try std.testing.expectEqual(@as(u16, 2), p.col);
+    try std.testing.expect(!p.via_newline);
 
-    // Malformed / truncated / overlong / surrogate / out-of-range inputs advance by 1 byte.
-    const bad = "\x80\xFF\xE0a\xE0\xB8";
-    try std.testing.expectEqual(@as(usize, 1), utf8CharLen(bad, 0)); // stray continuation
-    try std.testing.expectEqual(@as(usize, 1), utf8CharLen(bad, 1)); // invalid lead 0xFF
-    try std.testing.expectEqual(@as(usize, 1), utf8CharLen(bad, 2)); // 0xE0 followed by ASCII 'a'
-    try std.testing.expectEqual(@as(usize, 1), utf8CharLen(bad, 4)); // truncated 3-byte seq
-    try std.testing.expectEqual(@as(usize, 6), utf8CodepointCount(bad));
-    try std.testing.expectEqual(@as(usize, 0), utf8PrevChar("\x80\x80", 1));
-    try std.testing.expectEqual(@as(usize, 1), utf8PrevChar("\x80\x80", 2));
+    // Hard newline sets via_newline.
+    p.newline(0);
+    try std.testing.expectEqual(@as(u16, 2), p.row);
+    try std.testing.expectEqual(@as(u16, 0), p.col);
+    try std.testing.expect(p.via_newline);
+}
 
-    // Strict RFC 3629 rejection: overlong, surrogate, >U+10FFFF.
-    try std.testing.expectEqual(@as(usize, 1), utf8CharLen("\xC0\x80", 0));
-    try std.testing.expectEqual(@as(usize, 1), utf8CharLen("\xED\xA0\x80", 0));
-    try std.testing.expectEqual(@as(usize, 1), utf8CharLen("\xF4\x90\x80\x80", 0));
-    try std.testing.expectEqual(@as(usize, 1), utf8FloorBoundary("a\xE0\xB8", 2));
+test "SyntaxHighlighter.feedChar keeps multibyte UTF-8 atomic" {
+    var view = TermView.init(compat.posix.STDERR_FILENO);
+    var hl = SyntaxHighlighter{};
+    const src = "\"กข\" \\ก";
+    var i: usize = 0;
+    while (i < src.len) {
+        const clen = unicode.utf8CharLen(src, i);
+        hl.feedChar(&view, src[i .. i + clen]);
+        i += clen;
+    }
+    hl.flushWord(&view);
+    const out = view.out[0..view.out_len];
+    try std.testing.expect(std.unicode.utf8ValidateSlice(out));
+    try std.testing.expect(std.mem.indexOf(u8, out, "กข") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "ก") != null);
 }
 
 test "EditBuffer deleteByteRange, transposeChars, and UTF-8 set truncation" {
@@ -1073,4 +1159,52 @@ test "EditBuffer deleteByteRange, transposeChars, and UTF-8 set truncation" {
     try std.testing.expectEqual(@as(usize, 1), buf.insertSlice("xก"));
     try std.testing.expectEqual(@as(u16, LINE_BUF_SIZE - 1), buf.len);
     try std.testing.expect(std.unicode.utf8ValidateSlice(buf.slice()));
+}
+
+test "PosTracker.advancePrompt handles multi-line ANSI, wrapping, tabs, emoji, and u16 edge" {
+    var p = PosTracker{};
+    p.advancePrompt("line1\n> ", 80);
+    try std.testing.expectEqual(@as(u16, 1), p.row);
+    try std.testing.expectEqual(@as(u16, 2), p.col);
+    try std.testing.expect(!p.via_newline);
+
+    p = .{};
+    p.advancePrompt("\n\x1b[1;37muser\x1b[0m 📦\n\x1b[1;32m❯\x1b[0m ", 80);
+    try std.testing.expectEqual(@as(u16, 2), p.row);
+    try std.testing.expectEqual(@as(u16, 2), p.col);
+
+    p = .{};
+    p.advancePrompt("\nabcdefghij\n> ", 6);
+    try std.testing.expectEqual(@as(u16, 3), p.row);
+    try std.testing.expectEqual(@as(u16, 2), p.col);
+
+    // Exact-width line followed by \n consumes deferred wrap instead of double-incrementing.
+    p = .{};
+    p.advancePrompt("123456\n> ", 6);
+    try std.testing.expectEqual(@as(u16, 1), p.row);
+    try std.testing.expectEqual(@as(u16, 2), p.col);
+
+    // Trailing \n leaves via_newline=true so positionCursor does not undo the row.
+    p = .{};
+    p.advancePrompt("line1\n", 80);
+    try std.testing.expectEqual(@as(u16, 1), p.row);
+    try std.testing.expectEqual(@as(u16, 0), p.col);
+    try std.testing.expect(p.via_newline);
+
+    // Tab stops and emoji clusters.
+    p = .{};
+    p.advancePrompt("ab\t> ", 80);
+    try std.testing.expectEqual(@as(u16, 0), p.row);
+    try std.testing.expectEqual(@as(u16, 10), p.col);
+
+    p = .{};
+    p.advancePrompt("🇹🇭 👍🏽> ", 80);
+    try std.testing.expectEqual(@as(u16, 0), p.row);
+    try std.testing.expectEqual(@as(u16, 7), p.col);
+
+    // Wide char at u16 max width must not overflow.
+    p = .{ .row = 0, .col = 65534 };
+    p.advance(2, 65535);
+    try std.testing.expectEqual(@as(u16, 1), p.row);
+    try std.testing.expectEqual(@as(u16, 2), p.col);
 }

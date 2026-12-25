@@ -25,6 +25,7 @@ const completion_mod = @import("completion.zig");
 const dispatch = @import("dispatch.zig");
 const eval = @import("eval.zig");
 const editor = @import("editor.zig");
+const unicode = @import("unicode.zig");
 
 const Action = input_mod.Action;
 const MoveCursorAction = input_mod.MoveCursorAction;
@@ -73,6 +74,7 @@ pub fn handleAction(self: *Shell, action: Action) !void {
                 self.ctrl_d_pending = true;
                 try self.stdout().writeAll("\r\n(press ctrl+d again to exit)\r\n");
                 try self.stdout().flush();
+                self.term_view.finishLine();
                 try self.renderLine();
             }
         },
@@ -401,7 +403,7 @@ pub fn handleAction(self: *Shell, action: Action) !void {
                 // ghost is shown, so the following newline stays clean.
                 self.term_view.ghost_text = "";
                 {
-                    var pbuf: [256]u8 = undefined;
+                    var pbuf: [prompt_mod.PROMPT_BUF_SIZE]u8 = undefined;
                     const p = prompt_mod.buildPrompt(self, &pbuf);
                     self.term_view.render(&self.edit_buf, p.slice, p.visible_len) catch {};
                 }
@@ -776,28 +778,28 @@ fn handleCursorMovement(self: *Shell, move_action: MoveCursorAction) !void {
 
     self.edit_buf.cursor = @intCast(new_pos);
 
-    // Use renderLine when content wraps across terminal rows
-    // (multiline content OR single-line that exceeds terminal width)
-    var prompt_buf: [256]u8 = undefined;
+    // Use renderLine when content wraps, contains newlines/tabs, or fills the row.
+    var prompt_buf: [prompt_mod.PROMPT_BUF_SIZE]u8 = undefined;
     const prompt_info = prompt_mod.buildPrompt(self, &prompt_buf);
-    const total_width = @as(usize, prompt_info.visible_len) + cmd.len;
-    const wraps = std.mem.indexOfScalar(u8, cmd, '\n') != null or
-        (self.terminal_width > 0 and total_width > self.terminal_width);
+    const term_w = if (self.term_view.term.width > 0) self.term_view.term.width else self.terminal_width;
+    const total_width = @as(usize, prompt_info.visible_len) + unicode.displayWidth(cmd);
+    const wraps = std.mem.indexOfAny(u8, cmd, "\n\t") != null or
+        std.mem.indexOfAny(u8, prompt_info.slice, "\n\r\t") != null or
+        (term_w > 0 and total_width >= term_w);
 
     if (wraps) {
         try self.stdout().flush();
         try self.renderLine();
     } else {
-        const lo = @min(old_pos, new_pos);
-        const hi = @max(old_pos, new_pos);
-        const steps = editor.utf8CodepointCount(cmd[lo..hi]);
-        if (steps > 0) {
-            if (new_pos > old_pos) {
-                try self.stdout().print("\x1b[{d}C", .{steps});
-            } else {
-                try self.stdout().print("\x1b[{d}D", .{steps});
-            }
+        const old_col = @as(usize, prompt_info.visible_len) + unicode.displayWidth(cmd[0..old_pos]);
+        const new_col = @as(usize, prompt_info.visible_len) + unicode.displayWidth(cmd[0..new_pos]);
+        if (new_col > old_col) {
+            try self.stdout().print("\x1b[{d}C", .{new_col - old_col});
+        } else if (old_col > new_col) {
+            try self.stdout().print("\x1b[{d}D", .{old_col - new_col});
         }
+        self.term_view.term.col = @intCast(@min(new_col, std.math.maxInt(u16)));
+        self.term_view.last_cursor = self.edit_buf.cursor;
     }
 }
 

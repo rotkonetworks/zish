@@ -501,7 +501,7 @@ pub fn renderLine(self: *Shell) !void {
     // update ghost text suggestion before rendering
     completion_mod.updateGhostText(self);
     self.term_view.ghost_text = self.ghost.buf[0..self.ghost.len];
-    var prompt_buf: [256]u8 = undefined;
+    var prompt_buf: [prompt_mod.PROMPT_BUF_SIZE]u8 = undefined;
     const prompt = prompt_mod.buildPrompt(self, &prompt_buf);
     try self.term_view.render(&self.edit_buf, prompt.slice, prompt.visible_len);
 }
@@ -1153,9 +1153,12 @@ fn readNextAction(self: *Shell) !Action {
             self.paste_mode = false;
             return .cancel;
         }
-        // Store newlines for multiline editing
+        // Store newlines and tabs for multiline/indented pasted editing
         if (char == '\n' or char == '\r') {
             return .{ .input_char = '\n' };
+        }
+        if (char == '\t') {
+            return .{ .input_char = '\t' };
         }
         // Printable ASCII or any UTF-8 byte (>= 0x80). Dropping non-ASCII here
         // is why pasted commands with accents / CJK / a stray non-breaking space
