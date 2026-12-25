@@ -1430,6 +1430,29 @@ expect "unicode escape: surrogates and >U+10FFFF stay literal" \
     0 \
     'printf "%s\n" $'\''\uD800|\uDFFF|\U00110000|\UFFFFFFFF'\''; echo -e '\''\uD800|\uDFFF|\U00110000|\UFFFFFFFF'\''; printf '\''\uD800|\uDFFF|\U00110000|\UFFFFFFFF\n'\''; printf '\''%b\n'\'' '\''\uD800|\uDFFF|\U00110000|\UFFFFFFFF'\'''
 
+# --- UTF-8 character operations: ${#var}, ${var:off:len}, read -n, printf "'c" ---
+same_as_bash_utf8 "utf8 char ops: \${#var} scalar, array elem, positional, env" \
+    's="กขค"; echo ${#s}; s="aก🦀b"; echo ${#s}; s="กี้"; echo ${#s} $((${#s} + 1)); arr=("กขค" "🦀"); echo ${#arr[@]} ${#arr[0]} ${#arr[1]}; set -- "กขค" "🦀"; echo ${#1} ${#2}; export UE_ENV="ก🦀"; echo ${#UE_ENV}'
+same_as_bash_utf8 "utf8 char ops: \${#var} invalid UTF-8 bytes" \
+    's=$'\''\xff'\''a; echo ${#s}; s=$'\''\xe0\xb8'\''a; echo ${#s}; s=$'\''\xc0\x80'\''; echo ${#s}; s=$'\''\xed\xa0\x80'\''; echo ${#s}'
+same_as_bash_utf8 "utf8 char ops: \${var:off:len} positive and negative" \
+    's="aกข🦀z"; printf "[%s]" "${s:0:2}" "${s:1:2}" "${s:2:2}" "${s:3:2}" "${s:4:5}" "${s:10:2}" "${s:2}" "${s: -2}" "${s: -3:2}" "${s:1:-1}" "${s: -4:-1}" "${s: -5:3}" "${s: -99}" "${s: -99:2}" "${s:2:-3}" "${s:0:0}"; echo; arr=("aกข🦀z"); echo "[${arr[0]:1:3}]"; b=$'\''\xff'\''กข; printf "%s|" "${b:1:1}" "${b:0:2}" | od -An -tx1'
+same_as_bash_utf8 "utf8 char ops: read -n pipe and file" \
+    'printf "กขคง" | (read -n 2 x; printf "x=[%s] " "$x"; cat); echo; printf "aก🦀b" | (read -n 3 x; printf "x=[%s] " "$x"; cat); echo; printf "กข" | (read -n 0 x; rc=$?; printf "rc=%d x=[%s] rest=[" "$rc" "$x"; cat; printf "]\n"); printf "ก\nข" | (read -n 2 x; rc=$?; printf "rc=%d x=[%s] rest=[" "$rc" "$x"; cat; printf "]\n"); printf "ก" | (read -n 2 x; echo "rc=$? x=[$x]"); printf "กข" | (read -n 2 x; echo "rc=$? x=[$x]"); printf "กขคง" > rn4.$$; (read -n 2 x; printf "file=[%s] rest=[" "$x"; cat; printf "]\n") < rn4.$$; rm -f rn4.$$'
+same_as_bash_utf8 "utf8 char ops: read -n backslash and invalid UTF-8" \
+    'printf '\''ก\\ขค'\'' | (read -n 2 x; printf "nr=[%s] " "$x"; cat); echo; printf '\''ก\\ขค'\'' | (read -r -n 2 x; printf "r=[%s] " "$x"; cat); echo; printf '\''a\\\nbค'\'' | (read -n 2 x; printf "cont=[%s] " "$x"; cat); echo; printf '\''\xffa'\'' | (read -n 1 x; rc=$?; printf "ff rc=%d " "$rc"; printf "%s" "$x" | od -An -tx1; cat | od -An -tx1); printf '\''\xc0\x80a'\'' | (read -n 1 x; rc=$?; printf "c0 rc=%d " "$rc"; printf "%s" "$x" | od -An -tx1; cat | od -An -tx1); printf '\''\xe0\xb8a'\'' | (read -n 1 x; rc=$?; printf "t3 rc=%d " "$rc"; printf "%s" "$x" | od -An -tx1; cat | od -An -tx1); printf '\''\xe0a'\'' | (read -n 1 x; rc=$?; printf "t2 rc=%d " "$rc"; printf "%s" "$x" | od -An -tx1; cat | od -An -tx1); printf '\''\xe0\xb8'\'' | (read -n 1 x; rc=$?; printf "teof rc=%d " "$rc"; printf "%s" "$x" | od -An -tx1)'
+# zish stops before '\n' on a truncated UTF-8 sequence (matching bash 5.3;
+# bash 5.2 consumes '\n' as a failed continuation byte).
+expect "utf8 char ops: read stops at newline after truncated UTF-8" \
+'pnl rc=0  e0
+next
+n2nl rc=0  e0 b8
+next' \
+    0 \
+    'printf '\''\xe0\nnext\n'\'' | (read x; rc=$?; printf "pnl rc=%d " "$rc"; printf "%s" "$x" | od -An -tx1; cat); printf '\''\xe0\xb8\nnext\n'\'' | (read -n 2 x; rc=$?; printf "n2nl rc=%d " "$rc"; printf "%s" "$x" | od -An -tx1; cat)'
+same_as_bash_utf8 "utf8 char ops: printf quote-char constants" \
+    'printf "d=%d,%d i=%i u=%u x=%x X=%X o=%o f=%.1f e=%.3e w=[%*d]\n" "'\''ก" "\"🦀" "'\''é" "'\''🦀" "'\''ก" "'\''中" "'\''ก" "'\''ก" "'\''ก" "'\''!" 1; [ "$(printf "%.2e %g" "'\''ก" "'\''ก")" = "$(printf "%.2e %g" 3585 3585)" ] && echo eg_ok; printf "empty=%d,%d extra=%d lead=%d\n" "'\''" "\"" "'\''กข" " '\''A"; printf "inv=%d,%d,%d,%d\n" "'\''"$'\''\xff'\'' "'\''"$'\''\xe0\xb8'\'' "'\''"$'\''\xed\xa0\x80'\'' "'\''"$'\''\xc0\x80'\'''
+
 # Invocation: same argv to both shells. -c is a boolean flag and the command
 # is the first operand, so options may follow it. Claude Code runs
 # `$SHELL -c -l '<cmd>'`; zish used to take `-l` as the command string.
