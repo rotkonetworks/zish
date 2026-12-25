@@ -1,5 +1,18 @@
 # changelog
 
+## v0.27.0
+
+### added
+- `mem` feat: single-writer bounded ensemble memory.
+- Native UTF-8 / Unicode support across line editor, vi mode, completion, display-width measurement, `\uXXXX`/`\UXXXXXXXX` escapes, `${#var}`, `${var:off:len}`, `read -n`, `printf "'c"`, glob, parameter expansion, `=~` regex, and multibyte `IFS` (#43–#47, #48, #49).
+- `read -a ARRAY` (plus combined short flags like `-ra`) (#52).
+
+### fixed
+- Command substitution (`$(...)` and backticks) strips only trailing `\n`, preserving trailing `\r` (#50).
+- POSIX character classes (`[[:alpha:]]`, `[[:digit:]]`, etc., with Unicode support) work in `[[ == ]]`, `case`, pathname globbing, and `=~` regex; `[[`/`]]` are lexed as test keywords only when standalone, and quoted `"!"` inside `[[ ]]` is matched literally rather than treated as negation (#51).
+- Array element-wise parameter expansion (`${arr[@]/pat/rep}`, `#`/`##`, `%`/`%%`, `^`/`^^`/`,`/`,,`, `:off:len`, and `${arr[*]...}`) preserves per-element field boundaries and applies operators to every element (#53).
+- Case modification (`${var^}`, `${var^^}`, `${var,}`, `${var,,}`) is Unicode-aware and honors optional glob patterns (#54).
+
 ## v0.26.4
 
 ### fixed
