@@ -24,6 +24,7 @@ const input_mod = @import("input.zig");
 const completion_mod = @import("completion.zig");
 const dispatch = @import("dispatch.zig");
 const eval = @import("eval.zig");
+const editor = @import("editor.zig");
 
 const Action = input_mod.Action;
 const MoveCursorAction = input_mod.MoveCursorAction;
@@ -135,7 +136,20 @@ pub fn handleAction(self: *Shell, action: Action) !void {
             // exit completion mode when typing
             completion_mod.exitCompletionMode(self);
 
+            if (self.drop_utf8_cont > 0 and (char & 0xC0) == 0x80) {
+                self.drop_utf8_cont -= 1;
+                return;
+            }
+            self.drop_utf8_cont = 0;
+
             if (self.search_mode) {
+                if (char >= 0xC2 and char <= 0xF4) {
+                    const need = std.unicode.utf8ByteSequenceLength(char) catch 1;
+                    if (self.search_len + need > self.search_buffer.len) {
+                        self.drop_utf8_cont = @intCast(need - 1);
+                        return;
+                    }
+                }
                 // Add to search buffer and show live results
                 if (self.search_len < self.search_buffer.len) {
                     self.search_buffer[self.search_len] = char;
@@ -150,6 +164,14 @@ pub fn handleAction(self: *Shell, action: Action) !void {
                     return; // don't insert, don't redraw
                 }
                 self.completion.skip_next_slash = false; // clear for any other char
+
+                if (char >= 0xC2 and char <= 0xF4) {
+                    const need = std.unicode.utf8ByteSequenceLength(char) catch 1;
+                    if (self.edit_buf.len + need > editor.LINE_BUF_SIZE - 1) {
+                        self.drop_utf8_cont = @intCast(need - 1);
+                        return;
+                    }
+                }
 
                 // Use new edit_buf for insertion
                 if (!self.edit_buf.insert(char)) return;
@@ -169,7 +191,7 @@ pub fn handleAction(self: *Shell, action: Action) !void {
         .backspace => {
             if (self.search_mode) {
                 if (self.search_len > 0) {
-                    self.search_len -= 1;
+                    self.search_len = editor.utf8PrevChar(self.search_buffer[0..self.search_len], self.search_len);
                     self.search_index = 0; // term changed → most recent match
                     try self.showSearchMatch();
                 }
@@ -199,11 +221,7 @@ pub fn handleAction(self: *Shell, action: Action) !void {
             while (pos > 0 and text[pos - 1] != ' ' and text[pos - 1] != '\t') : (pos -= 1) {}
 
             // delete from pos to cursor
-            const chars_to_delete = self.edit_buf.cursor - pos;
-            var i: usize = 0;
-            while (i < chars_to_delete) : (i += 1) {
-                _ = self.edit_buf.delete();
-            }
+            _ = self.edit_buf.deleteByteRange(pos, self.edit_buf.cursor);
 
             if (self.history_index != -1) {
                 self.history_search_prefix_len = self.edit_buf.len;
@@ -218,9 +236,7 @@ pub fn handleAction(self: *Shell, action: Action) !void {
                 // Save killed text to yank buffer
                 @memcpy(self.vi.yank_buf[0..pos], self.edit_buf.text[0..pos]);
                 self.vi.yank_len = @intCast(pos);
-                // Delete by repeated backspace
-                var i: usize = 0;
-                while (i < pos) : (i += 1) _ = self.edit_buf.delete();
+                _ = self.edit_buf.deleteByteRange(0, pos);
                 if (self.history_index != -1) {
                     self.history_search_prefix_len = self.edit_buf.len;
                 }
@@ -237,9 +253,7 @@ pub fn handleAction(self: *Shell, action: Action) !void {
                 const len = end - start;
                 @memcpy(self.vi.yank_buf[0..len], self.edit_buf.text[start..end]);
                 self.vi.yank_len = @intCast(len);
-                self.edit_buf.cursor = start;
-                var i: usize = 0;
-                while (i < len) : (i += 1) _ = self.edit_buf.deleteForward();
+                _ = self.edit_buf.deleteByteRange(start, end);
                 if (self.history_index != -1) {
                     self.history_search_prefix_len = self.edit_buf.len;
                 }
@@ -260,20 +274,7 @@ pub fn handleAction(self: *Shell, action: Action) !void {
 
         .transpose_chars => {
             // Ctrl+T: swap character before cursor with character at cursor
-            if (self.edit_buf.cursor > 0 and self.edit_buf.cursor < self.edit_buf.len) {
-                const c1 = self.edit_buf.text[self.edit_buf.cursor - 1];
-                const c2 = self.edit_buf.text[self.edit_buf.cursor];
-                self.edit_buf.text[self.edit_buf.cursor - 1] = c2;
-                self.edit_buf.text[self.edit_buf.cursor] = c1;
-                self.edit_buf.cursor += 1;
-                try self.renderLine();
-            } else if (self.edit_buf.cursor >= 2 and self.edit_buf.cursor == self.edit_buf.len) {
-                // at end of line: swap last two chars (bash behavior)
-                const pos = self.edit_buf.cursor;
-                const c1 = self.edit_buf.text[pos - 2];
-                const c2 = self.edit_buf.text[pos - 1];
-                self.edit_buf.text[pos - 2] = c2;
-                self.edit_buf.text[pos - 1] = c1;
+            if (self.edit_buf.transposeChars()) {
                 try self.renderLine();
             }
         },
@@ -327,9 +328,7 @@ pub fn handleAction(self: *Shell, action: Action) !void {
                         @memcpy(self.vi.yank_buf[0..len], self.edit_buf.text[start..end]);
                         self.vi.yank_len = @intCast(len);
                         // delete
-                        self.edit_buf.cursor = start;
-                        var i: usize = 0;
-                        while (i < len) : (i += 1) _ = self.edit_buf.deleteForward();
+                        _ = self.edit_buf.deleteByteRange(start, end);
                         if (self.history_index != -1) {
                             self.history_search_prefix_len = self.edit_buf.len;
                         }
@@ -340,13 +339,21 @@ pub fn handleAction(self: *Shell, action: Action) !void {
                 .char_at => |pos| {
                     if (pos < self.edit_buf.len) {
                         const old_cursor = self.edit_buf.cursor;
-                        self.edit_buf.cursor = @intCast(pos);
-                        _ = self.edit_buf.deleteForward();
-                        self.edit_buf.cursor = if (old_cursor > pos) old_cursor - 1 else old_cursor;
-                        if (self.history_index != -1) {
-                            self.history_search_prefix_len = self.edit_buf.len;
+                        const start_u16: u16 = @intCast(editor.utf8FloorBoundary(self.edit_buf.slice(), pos));
+                        const end_u16: u16 = @intCast(editor.utf8NextChar(self.edit_buf.slice(), start_u16));
+                        const removed = end_u16 - start_u16;
+                        if (self.edit_buf.deleteByteRange(start_u16, end_u16)) {
+                            self.edit_buf.cursor = if (old_cursor >= end_u16)
+                                old_cursor - removed
+                            else if (old_cursor > start_u16)
+                                start_u16
+                            else
+                                old_cursor;
+                            if (self.history_index != -1) {
+                                self.history_search_prefix_len = self.edit_buf.len;
+                            }
+                            try self.renderLine();
                         }
-                        try self.renderLine();
                     }
                 },
             }
@@ -517,6 +524,7 @@ pub fn handleAction(self: *Shell, action: Action) !void {
                         {
                             _ = self.edit_buf.moveLeft();
                         }
+                        self.clampCursorNormal();
                     }
                 },
             }
@@ -720,10 +728,21 @@ fn handleCursorMovement(self: *Shell, move_action: MoveCursorAction) !void {
     // Calculate new position (clamped to valid range)
     const new_pos = switch (move_action) {
         .relative => |steps| blk: {
-            const new = @as(isize, @intCast(self.edit_buf.cursor)) + steps;
-            break :blk @as(usize, @intCast(@max(0, @min(new, @as(isize, @intCast(max_pos))))));
+            var pos: usize = self.edit_buf.cursor;
+            if (steps > 0) {
+                var remaining: isize = steps;
+                while (remaining > 0 and pos < max_pos) : (remaining -= 1) {
+                    pos = editor.utf8NextChar(cmd, pos);
+                }
+            } else if (steps < 0) {
+                var remaining: isize = -steps;
+                while (remaining > 0 and pos > 0) : (remaining -= 1) {
+                    pos = editor.utf8PrevChar(cmd, pos);
+                }
+            }
+            break :blk pos;
         },
-        .absolute => |pos| @min(pos, max_pos),
+        .absolute => |pos| editor.utf8FloorBoundary(cmd, @min(pos, max_pos)),
         .to_line_start => findCurrentLineStart(self, cmd, old_pos),
         .to_line_end => findCurrentLineEnd(self, cmd, old_pos),
         .word_forward => |boundary| findWordForward(self, boundary),
@@ -769,15 +788,15 @@ fn handleCursorMovement(self: *Shell, move_action: MoveCursorAction) !void {
         try self.stdout().flush();
         try self.renderLine();
     } else {
-        const steps = if (new_pos > old_pos)
-            new_pos - old_pos
-        else
-            old_pos - new_pos;
-
-        if (new_pos > old_pos) {
-            try self.stdout().print("\x1b[{d}C", .{steps});
-        } else {
-            try self.stdout().print("\x1b[{d}D", .{steps});
+        const lo = @min(old_pos, new_pos);
+        const hi = @max(old_pos, new_pos);
+        const steps = editor.utf8CodepointCount(cmd[lo..hi]);
+        if (steps > 0) {
+            if (new_pos > old_pos) {
+                try self.stdout().print("\x1b[{d}C", .{steps});
+            } else {
+                try self.stdout().print("\x1b[{d}D", .{steps});
+            }
         }
     }
 }
@@ -871,54 +890,72 @@ fn findCurrentLineEnd(self: *Shell, cmd: []const u8, pos: usize) usize {
 
 fn findWordForward(self: *Shell, boundary: WordBoundary) usize {
     const buf = self.edit_buf.slice();
-    var pos = self.edit_buf.cursor;
-    const max = self.edit_buf.len;
+    var pos: usize = self.edit_buf.cursor;
+    const max: usize = self.edit_buf.len;
 
     if (pos >= max) return max;
 
     return switch (boundary) {
         .word => blk: {
-            // Skip current word (alphanumeric + underscore)
-            while (pos < max and isWordChar(buf[pos])) : (pos += 1) {}
+            // Skip current word (alphanumeric + underscore + UTF-8)
+            while (pos < max and isWordChar(buf[pos])) {
+                pos = editor.utf8NextChar(buf, pos);
+            }
             // Skip whitespace
-            while (pos < max and isWhitespace(buf[pos])) : (pos += 1) {}
+            while (pos < max and isWhitespace(buf[pos])) {
+                pos = editor.utf8NextChar(buf, pos);
+            }
             break :blk pos;
         },
         .WORD => blk: {
             // Skip non-whitespace
-            while (pos < max and !isWhitespace(buf[pos])) : (pos += 1) {}
+            while (pos < max and !isWhitespace(buf[pos])) {
+                pos = editor.utf8NextChar(buf, pos);
+            }
             // Skip whitespace
-            while (pos < max and isWhitespace(buf[pos])) : (pos += 1) {}
+            while (pos < max and isWhitespace(buf[pos])) {
+                pos = editor.utf8NextChar(buf, pos);
+            }
             break :blk pos;
         },
         .word_end => blk: {
             // Move forward one if we're on the last char of a word
-            if (pos < max and isWordChar(buf[pos]) and
-                (pos + 1 >= max or !isWordChar(buf[pos + 1])))
-            {
-                pos += 1;
+            if (pos < max and isWordChar(buf[pos])) {
+                const next = editor.utf8NextChar(buf, pos);
+                if (next >= max or !isWordChar(buf[next])) {
+                    pos = next;
+                }
             }
             // Skip whitespace
-            while (pos < max and isWhitespace(buf[pos])) : (pos += 1) {}
+            while (pos < max and isWhitespace(buf[pos])) {
+                pos = editor.utf8NextChar(buf, pos);
+            }
             // Move to end of word
-            while (pos < max and isWordChar(buf[pos])) : (pos += 1) {}
-            // Back up one to be ON the last character
-            if (pos > self.edit_buf.cursor) pos -= 1;
+            while (pos < max and isWordChar(buf[pos])) {
+                pos = editor.utf8NextChar(buf, pos);
+            }
+            // Back up one char to be ON the last character
+            if (pos > self.edit_buf.cursor) pos = editor.utf8PrevChar(buf, pos);
             break :blk pos;
         },
         .WORD_end => blk: {
             // Move forward one if we're on the last char of a WORD
-            if (pos < max and !isWhitespace(buf[pos]) and
-                (pos + 1 >= max or isWhitespace(buf[pos + 1])))
-            {
-                pos += 1;
+            if (pos < max and !isWhitespace(buf[pos])) {
+                const next = editor.utf8NextChar(buf, pos);
+                if (next >= max or isWhitespace(buf[next])) {
+                    pos = next;
+                }
             }
             // Skip whitespace
-            while (pos < max and isWhitespace(buf[pos])) : (pos += 1) {}
+            while (pos < max and isWhitespace(buf[pos])) {
+                pos = editor.utf8NextChar(buf, pos);
+            }
             // Move to end of WORD
-            while (pos < max and !isWhitespace(buf[pos])) : (pos += 1) {}
-            // Back up one to be ON the last character
-            if (pos > self.edit_buf.cursor) pos -= 1;
+            while (pos < max and !isWhitespace(buf[pos])) {
+                pos = editor.utf8NextChar(buf, pos);
+            }
+            // Back up one char to be ON the last character
+            if (pos > self.edit_buf.cursor) pos = editor.utf8PrevChar(buf, pos);
             break :blk pos;
         },
     };
@@ -928,28 +965,40 @@ fn findWordBackward(self: *Shell, boundary: WordBoundary) usize {
     const buf = self.edit_buf.slice();
     if (self.edit_buf.cursor == 0) return 0;
 
-    var pos = self.edit_buf.cursor - 1;
+    var pos = editor.utf8PrevChar(buf, self.edit_buf.cursor);
 
     return switch (boundary) {
         .word, .word_end => blk: {
             // Skip whitespace
-            while (pos > 0 and isWhitespace(buf[pos])) : (pos -= 1) {}
+            while (pos > 0 and isWhitespace(buf[pos])) {
+                pos = editor.utf8PrevChar(buf, pos);
+            }
             // Skip to beginning of word
-            while (pos > 0 and isWordChar(buf[pos - 1])) : (pos -= 1) {}
+            while (pos > 0) {
+                const prev = editor.utf8PrevChar(buf, pos);
+                if (!isWordChar(buf[prev])) break;
+                pos = prev;
+            }
             break :blk pos;
         },
         .WORD, .WORD_end => blk: {
             // Skip whitespace
-            while (pos > 0 and isWhitespace(buf[pos])) : (pos -= 1) {}
+            while (pos > 0 and isWhitespace(buf[pos])) {
+                pos = editor.utf8PrevChar(buf, pos);
+            }
             // Skip to beginning of WORD
-            while (pos > 0 and !isWhitespace(buf[pos - 1])) : (pos -= 1) {}
+            while (pos > 0) {
+                const prev = editor.utf8PrevChar(buf, pos);
+                if (isWhitespace(buf[prev])) break;
+                pos = prev;
+            }
             break :blk pos;
         },
     };
 }
 
 fn isWordChar(c: u8) bool {
-    return std.ascii.isAlphanumeric(c) or c == '_';
+    return std.ascii.isAlphanumeric(c) or c == '_' or c >= 0x80;
 }
 
 fn isWhitespace(c: u8) bool {

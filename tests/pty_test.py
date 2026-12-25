@@ -1017,6 +1017,114 @@ def _(sh):
 
 
 # ---------------------------------------------------------------------------
+print("\nUTF-8 line editing")
+# ---------------------------------------------------------------------------
+
+
+@test("UTF-8 left arrow inserts at char boundary, not mid-byte")
+def _(sh):
+    sh.send("printf 'LA:%s\\n' กข")
+    sh.read(quiet_for=0.15, timeout=2.0)
+    sh.send("\x1b[D")
+    sh.read(quiet_for=0.15, timeout=2.0)
+    sh.send("X\n")
+    expect_soon(sh, "LA:กXข")
+
+
+@test("UTF-8 ctrl-w deletes one multibyte word without over-deleting")
+def _(sh):
+    sh.send("printf 'CW:%s\\n' keep กข")
+    sh.read(quiet_for=0.15, timeout=2.0)
+    sh.send("\x17")
+    sh.read(quiet_for=0.15, timeout=2.0)
+    sh.send("\n")
+    expect_soon(sh, "CW:keep")
+
+
+@test("UTF-8 ctrl-k kills to end of line without eating next line")
+def _(sh):
+    sh.send("\x1b[200~echo A$((1+1)) กข\necho B$((2+2))\x1b[201~")
+    sh.read(quiet_for=0.2, timeout=2.0)
+    vi_normal(sh)
+    sh.send("gg0WWi")
+    sh.read(quiet_for=0.15, timeout=2.0)
+    sh.send("\x0b")
+    sh.read(quiet_for=0.15, timeout=2.0)
+    sh.send("\n")
+    out = expect_soon(sh, "B4")
+    assert "A2" in out and "o B4" not in out, f"ctrl-k over-deleted across newline: {out!r}"
+
+
+@test("UTF-8 ctrl-t transposes whole multibyte characters")
+def _(sh):
+    sh.send("printf 'TR:%s\\n' กข")
+    sh.read(quiet_for=0.15, timeout=2.0)
+    sh.send("\x14")
+    sh.read(quiet_for=0.15, timeout=2.0)
+    sh.send("\n")
+    expect_soon(sh, "TR:ขก")
+
+
+@test("UTF-8 ctrl-r reverse search accepts and backspaces multibyte queries")
+def _(sh):
+    # crypto.zig creates ~/.config/zish non-recursively, so give this shell a
+    # HOME whose .config/zish already exists so history initializes cleanly.
+    hist_home = tempfile.mkdtemp(prefix="zish-pty-hist-")
+    os.makedirs(os.path.join(hist_home, ".config", "zish"), exist_ok=True)
+    small = Shell(env_extra={"HOME": hist_home})
+    try:
+        small.read()
+        small.sendline("printf 'HIT:%s\\n' ไทย_77")
+        expect_soon(small, "HIT:ไทย_77")
+        small.sendline("echo noise")
+        expect_soon(small, "noise")
+        small.send("\x12")
+        time.sleep(0.1)
+        # Type "ไท🦀" (no match), then one Backspace: must drop all 4 bytes of
+        # 🦀 so the remaining query "ไท" matches "ไทย_77" (a 1-byte backspace
+        # would leave invalid trailing bytes and find nothing).
+        small.send("ไท🦀")
+        time.sleep(0.1)
+        small.send("\x7f")
+        small.read(quiet_for=0.15, timeout=2.0)
+        small.send("\n")
+        small.read(quiet_for=0.15, timeout=2.0)
+        small.send("\n")
+        expect_soon(small, "HIT:ไทย_77")
+    finally:
+        small.close()
+        shutil.rmtree(hist_home, ignore_errors=True)
+
+
+@test("UTF-8 vi dw, de, r, and visual d operate on exact multibyte ranges")
+def _(sh):
+    vi_edit(sh, "printf 'DW:%s\\n' กข คง", "0WWdw")
+    sh.send("\n")
+    expect_soon(sh, "DW:คง")
+    vi_edit(sh, "printf 'DE:%s\\n' กข คง", "0WWde")
+    sh.send("\n")
+    expect_soon(sh, "DE:คง")
+    vi_edit(sh, "printf 'VD:%s\\n' กข คง", "0WWvld")
+    sh.send("\n")
+    expect_soon(sh, "VD:คง")
+    vi_edit(sh, "printf 'VR:%s\\n' กz", "0WWra")
+    sh.send("\n")
+    expect_soon(sh, "VR:az")
+
+
+@test("UTF-8 tab completion common prefix does not split multibyte char")
+def _(sh):
+    sh.sendline("mkdir -p ~/utab && touch ~/utab/p_ก ~/utab/p_ข && cd ~/utab")
+    sh.read()
+    sh.send("printf 'TAB:[%s]\\n' p")
+    sh.read(quiet_for=0.15, timeout=2.0)
+    sh.send("\t")
+    sh.read(quiet_for=0.15, timeout=2.0)
+    sh.send("\n")
+    expect_soon(sh, "TAB:[p_]")
+
+
+# ---------------------------------------------------------------------------
 print("\nmultiline rendering")
 # ---------------------------------------------------------------------------
 
