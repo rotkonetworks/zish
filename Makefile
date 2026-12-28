@@ -90,7 +90,7 @@ ZISH_FEAT_ROOT ?= $(HOME)/.zish/feats
 
 .PHONY: feats
 feats:
-	zig build install-feats --release=safe -Dfeats=all -Dfeat-layout=registry --prefix $(ZISH_FEAT_ROOT)
+	zig build install-feats --release=safe -Dstrip=true -Dfeats=all -Dfeat-layout=registry --prefix $(ZISH_FEAT_ROOT)
 
 # ---- feat distribution ----
 # Pack one feat as the tarball gf installs (feat.toml + bin/<name> at top
@@ -145,7 +145,7 @@ dist-all:
 	@for a in $(DIST_ARCHES); do \
 		stage=dist/.musl-$$a; \
 		echo "dist: building all feats for $$a-linux-musl"; \
-		if ! zig build install-feats --release=safe -Dfeats=all -Dfeat-layout=registry \
+		if ! zig build install-feats --release=safe -Dstrip=true -Dfeats=all -Dfeat-layout=registry \
 			-Dtarget=$$a-linux-musl --prefix $$stage; then \
 			echo "dist: SKIP arch $$a (musl build failed)" >&2; rm -rf $$stage; continue; \
 		fi; \

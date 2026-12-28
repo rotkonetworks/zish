@@ -3,9 +3,11 @@
 //   jget -j PATH [FILE]      the raw JSON subtree at PATH
 //   jget -q PATH [FILE]      no output, exit status is the answer
 //
-// PATH is dot-separated, with integer elements indexing arrays:
+// PATH is dot-separated, with integer elements indexing arrays and `*`
+// selecting the first object member (or index 0 of an array):
 //   result.sync_info.latest_block_height
 //   markets.0.ticker
+//   query.pages.*.extract
 //
 // Why a feat: `jls` scans a scalar after `"key":` on a *line*, so it returns
 // nothing for a nested object — on a real cometbft `/status` payload it silently
@@ -100,6 +102,20 @@ fn objectMember(s: []const u8, i: usize, key: []const u8) ?[]const u8 {
     return null;
 }
 
+/// The first value bytes inside the object starting at s[i] == '{'.
+fn firstObjectMember(s: []const u8, i: usize) ?[]const u8 {
+    var j = skipWs(s, i);
+    if (j >= s.len or s[j] != '{') return null;
+    j = skipWs(s, j + 1);
+    if (j >= s.len or s[j] == '}' or s[j] != '"') return null;
+    const ke = stringEnd(s, j) orelse return null;
+    j = skipWs(s, ke);
+    if (j >= s.len or s[j] != ':') return null;
+    j = skipWs(s, j + 1);
+    const ve = valueEnd(s, j) orelse return null;
+    return s[j..ve];
+}
+
 /// The element at index `n` inside the array starting at s[i] == '['.
 fn arrayIndex(s: []const u8, i: usize, n: usize) ?[]const u8 {
     var j = skipWs(s, i);
@@ -123,15 +139,92 @@ fn walk(doc: []const u8, path: []const u8) ?[]const u8 {
     var it = std.mem.splitScalar(u8, path, '.');
     while (it.next()) |part| {
         if (part.len == 0) continue;
+        if (std.mem.eql(u8, part, "*")) {
+            const first = skipWs(cur, 0);
+            if (first >= cur.len) return null;
+            cur = switch (cur[first]) {
+                '{' => firstObjectMember(cur, first) orelse return null,
+                '[' => arrayIndex(cur, first, 0) orelse return null,
+                else => return null,
+            };
+            continue;
+        }
         const is_index = std.fmt.parseInt(usize, part, 10) catch null;
         if (is_index) |n| {
-            // array element: cur must be the array
             cur = arrayIndex(cur, 0, n) orelse return null;
         } else {
             cur = objectMember(cur, 0, part) orelse return null;
         }
     }
     return cur;
+}
+
+/// Unescape a quoted JSON string without fixed length truncation, including
+/// `\uXXXX` and UTF-16 surrogate pairs.
+fn unescapeJsonString(alloc: std.mem.Allocator, v: []const u8) ![]u8 {
+    var o: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer o.deinit(alloc);
+    var j: usize = 1;
+    const end = v.len - 1;
+    while (j < end) {
+        if (v[j] == '\\' and j + 1 < end) {
+            j += 1;
+            switch (v[j]) {
+                'n' => {
+                    try o.append(alloc, '\n');
+                    j += 1;
+                },
+                't' => {
+                    try o.append(alloc, '\t');
+                    j += 1;
+                },
+                'r' => {
+                    try o.append(alloc, '\r');
+                    j += 1;
+                },
+                'b' => {
+                    try o.append(alloc, 0x08);
+                    j += 1;
+                },
+                'f' => {
+                    try o.append(alloc, 0x0C);
+                    j += 1;
+                },
+                'u' => {
+                    if (j + 5 <= end) {
+                        const unit = std.fmt.parseInt(u16, v[j + 1 .. j + 5], 16) catch {
+                            try o.append(alloc, 'u');
+                            j += 1;
+                            continue;
+                        };
+                        j += 5;
+                        var cp: u21 = unit;
+                        if (unit >= 0xD800 and unit <= 0xDBFF and j + 6 <= end and v[j] == '\\' and v[j + 1] == 'u') {
+                            const low = std.fmt.parseInt(u16, v[j + 2 .. j + 6], 16) catch 0;
+                            if (low >= 0xDC00 and low <= 0xDFFF) {
+                                cp = 0x10000 + ((@as(u21, unit - 0xD800)) << 10) + @as(u21, low - 0xDC00);
+                                j += 6;
+                            }
+                        }
+                        var ub: [4]u8 = undefined;
+                        const ln = std.unicode.utf8Encode(cp, &ub) catch 0;
+                        if (ln > 0) try o.appendSlice(alloc, ub[0..ln]);
+                    } else {
+                        try o.append(alloc, 'u');
+                        j += 1;
+                    }
+                },
+                else => {
+                    try o.append(alloc, v[j]);
+                    j += 1;
+                },
+            }
+        } else {
+            try o.append(alloc, v[j]);
+            j += 1;
+        }
+    }
+    return o.toOwnedSlice(alloc);
 }
 
 pub fn main(init: std.process.Init) void {
@@ -164,7 +257,7 @@ pub fn main(init: std.process.Init) void {
             _ = feat.err(init.io, "jget: no input (stdin is a terminal)\n");
             std.process.exit(feat.EXIT_USAGE);
         }
-        break :blk feat.slurpStdin(alloc, init.io) catch {
+        break :blk feat.slurpStdin(arena, init.io) catch {
             _ = feat.err(init.io, "jget: cannot read stdin\n");
             std.process.exit(feat.EXIT_FAIL);
         };
@@ -178,28 +271,43 @@ pub fn main(init: std.process.Init) void {
         _ = feat.out(init.io, v);
         _ = feat.out(init.io, "\n");
     } else if (v.len >= 2 and v[0] == '"' and v[v.len - 1] == '"') {
-        // unescape the escapes that matter for a single line of output
-        var buf: [8192]u8 = undefined;
-        var n: usize = 0;
-        var j: usize = 1;
-        while (j + 1 < v.len and n < buf.len) : (j += 1) {
-            if (v[j] == '\\' and j + 1 < v.len - 1) {
-                j += 1;
-                buf[n] = switch (v[j]) {
-                    'n' => '\n',
-                    't' => '\t',
-                    'r' => '\r',
-                    else => v[j],
-                };
-            } else {
-                buf[n] = v[j];
-            }
-            n += 1;
-        }
-        _ = feat.out(init.io, buf[0..n]);
+        const unescaped = unescapeJsonString(alloc, v) catch {
+            _ = feat.err(init.io, "jget: out of memory\n");
+            std.process.exit(feat.EXIT_FAIL);
+        };
+        defer alloc.free(unescaped);
+        _ = feat.out(init.io, unescaped);
         _ = feat.out(init.io, "\n");
     } else {
         _ = feat.out(init.io, v);
         _ = feat.out(init.io, "\n");
     }
+}
+
+test "walk supports wildcard on objects and arrays" {
+    const doc =
+        \\{"query":{"pages":{"11398":{"title":"Risto Ryti","extract":"Risto Ryti \u2013 p\u00e4\u00e4ministeri"}}},"items":["first","second"]}
+    ;
+    const raw = walk(doc, "query.pages.*.extract").?;
+    const decoded = try unescapeJsonString(std.testing.allocator, raw);
+    defer std.testing.allocator.free(decoded);
+    try std.testing.expectEqualStrings("Risto Ryti – pääministeri", decoded);
+
+    const item = walk(doc, "items.*").?;
+    try std.testing.expectEqualStrings("\"first\"", item);
+}
+
+test "unescapeJsonString handles surrogate pairs and long strings" {
+    const pair = try unescapeJsonString(std.testing.allocator, "\"\\uD83D\\uDE00\"");
+    defer std.testing.allocator.free(pair);
+    try std.testing.expectEqualStrings("😀", pair);
+
+    var big: std.ArrayListUnmanaged(u8) = .empty;
+    defer big.deinit(std.testing.allocator);
+    try big.append(std.testing.allocator, '"');
+    try big.appendNTimes(std.testing.allocator, 'a', 12_000);
+    try big.append(std.testing.allocator, '"');
+    const out_str = try unescapeJsonString(std.testing.allocator, big.items);
+    defer std.testing.allocator.free(out_str);
+    try std.testing.expectEqual(@as(usize, 12_000), out_str.len);
 }

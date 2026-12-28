@@ -5,9 +5,9 @@
 # are checked. What is pinned is the observable contract of each verb: fetch
 # strips tags / decodes entities / honours ZISH_WEB_MAX and its truncation
 # notice / treats a non-zero curl exit as a failure (exit 1, no stdout) rather
-# than an empty page; search parses DuckDuckGo's markup when no backend is
-# configured and fails loudly when the markup yields nothing; usage errors exit
-# 2; and a dead stdout reader kills the process with SIGPIPE (141), not a quiet 0.
+# than an empty page; search queries documented Wikimedia REST API by default
+# (and supports -l <lang>, ZISH_WEB_SEARCH JSON/HTML, empty-result exit 1);
+# usage errors exit 2; and a dead stdout reader kills the process with SIGPIPE (141).
 set -u
 cd "$(dirname "$0")/.."
 
@@ -22,44 +22,31 @@ pass=0; fail=0
 ok()  { pass=$((pass+1)); printf '  \033[32mPASS\033[0m %s\n' "$1"; }
 bad() { fail=$((fail+1)); printf '  \033[31mFAIL\033[0m %s\n' "$1"; }
 
-# ---- stub curl: dispatches on the URL, logs its argv, opens no socket -------
-# The feat execs `/usr/bin/env curl …`, so `curl` is found through PATH (the
-# stub dir must come first) and the rest of the system is untouched.
 STUB_LOG="$T/curl.log"; : > "$STUB_LOG"; export STUB_LOG
-gone() { : > "$STUB_LOG"; }   # forget the stub log between cases
+gone() { : > "$STUB_LOG"; }
 
 cat > "$T/stub/curl" <<'SH'
 #!/bin/sh
 printf '%s\n' "$*" >> "${STUB_LOG:?}"
 for a in "$@"; do url="$a"; done
 case "$url" in
-  *big*)        yes 'lorem ipsum dolor sit amet consectetur adipiscing elit' | head -c 131072 ;;
-  # Non-zero exit after emitting a partial body: what curl does on a timeout,
-  # a reset connection, or DNS failure mid-transfer. The feat must not read
-  # those bytes as a complete (if short) page.
-  *fail*)       printf '<html><body><h1>Partial</h1><p>cut off mid' ; exit 7 ;;
-  *duckduckgo*) cat "${STUB_BODY:?}" ;;
-  *)            printf '<html><body><h1>Title</h1><p>Hello &amp; goodbye &mdash; ok</p><script>var x=1;</script></body></html>\n' ;;
+  *big*)          yes 'lorem ipsum dolor sit amet consectetur adipiscing elit' | head -c 131072 ;;
+  *fail*)         printf '<html><body><h1>Partial</h1><p>cut off mid' ; exit 7 ;;
+  *searx*)        printf '{"results":[{"title":"SearX Hit","url":"https://example.org/s","content":"From <b>SearX</b>"}]}\n' ;;
+  *api.wikimedia.org*|*api.duckduckgo.com*) cat "${STUB_BODY:?}" ;;
+  *)              printf '<html><body><h1>Title</h1><p>Hello &amp; goodbye &mdash; ok</p><script>var x=1;</script></body></html>\n' ;;
 esac
 exit 0
 SH
 chmod +x "$T/stub/curl"
 
-# a DuckDuckGo-shaped page: result__a anchors (one behind an uddg= redirect),
-# each followed by a result__snippet
-cat > "$T/ddg.html" <<'HTML'
-<html><body>
-<div class="result results_links">
-  <a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa&amp;rut=ab">Example <b>Title</b></a>
-  <a class="result__snippet" href="http://x">A snippet about it.</a>
-</div>
-<div class="result results_links">
-  <a rel="nofollow" class="result__a" href="https://other.example/b">Other &amp; Co</a>
-  <a class="result__snippet" href="http://y">Another snippet.</a>
-</div>
-</body></html>
-HTML
-STUB_BODY="$T/ddg.html"; export STUB_BODY
+cat > "$T/wiki.json" <<'JSON'
+{"pages":[
+  {"id":1,"key":"Example_Title","title":"Example Title","description":"Demo page","excerpt":"A <span class=\"searchmatch\">snippet</span> about it."},
+  {"id":2,"key":"Other_Co","title":"Other & Co","description":"","excerpt":"Another snippet."}
+]}
+JSON
+STUB_BODY="$T/wiki.json"; export STUB_BODY
 
 W() { PATH="$T/stub:/usr/bin:/bin" HOME="$T/home" "$T/web" "$@"; }
 
@@ -70,6 +57,8 @@ o=$(W 2>&1); rc=$?
 [ "$rc" -eq 2 ] && ok "no verb -> exit 2" || bad "no verb exit $rc"
 case "$o" in *"usage: web search <query> | web fetch <url>"*) ok "no verb prints the usage line" ;; *) bad "no usage: $o" ;; esac
 gone
+o=$(W --help 2>&1); rc=$?
+[ "$rc" -eq 0 ] && ok "--help -> exit 0" || bad "--help exit $rc"
 W fetch >/dev/null 2>&1; rc=$?
 [ "$rc" -eq 2 ] && ok "fetch without a URL -> exit 2" || bad "fetch without URL exit $rc"
 W search >/dev/null 2>&1; rc=$?
@@ -90,11 +79,6 @@ case "$o" in *"[truncated"*) ok "over the bound -> truncation notice" ;; *) bad 
 case "$o" in *goodbye*) bad "text past the bound leaked: <$o>" ;; *) ok "nothing past the bound is emitted" ;; esac
 
 echo "== fetch: a non-zero curl is a failure, not an empty page =="
-# curl exits non-zero on a timeout, a refused connection, a DNS failure — and
-# may already have written part of the body. Collecting the child's status and
-# discarding it made those bytes read as a complete, successful page (exit 0),
-# indistinguishable from a genuinely empty document. Fail closed: exit 1, no
-# stdout at all, and the reason on stderr.
 gone
 o=$(W fetch http://stub/fail 2>"$T/fail.err"); rc=$?
 [ "$rc" -eq 1 ] && ok "curl exits non-zero -> fetch exits 1" || bad "failed fetch exit $rc: <$o>"
@@ -105,27 +89,33 @@ case "$(cat "$T/fail.err")" in
     *) bad "no failure diagnostic: <$(cat "$T/fail.err")>" ;;
 esac
 
-echo "== search: DuckDuckGo markup parsed (default backend) =="
+echo "== search: Wikimedia REST API parsed (default backend) =="
 gone
 o=$(W search zish shell); rc=$?
 [ "$rc" -eq 0 ] && ok "search exits 0" || bad "search exit $rc: $o"
-case "$o" in *"1. Example Title"*) ok "title parsed, inline tags stripped" ;; *) bad "no first title: <$o>" ;; esac
-case "$o" in *"https://example.com/a"*) ok "uddg= redirect unwrapped to the real URL" ;; *) bad "url not decoded: <$o>" ;; esac
-case "$o" in *"A snippet about it."*) ok "snippet parsed" ;; *) bad "no snippet: <$o>" ;; esac
-case "$o" in *"2. Other & Co"*) ok "second result numbered, entities decoded" ;; *) bad "no second result: <$o>" ;; esac
-grep -q 'html.duckduckgo.com/html/?q=zish%20shell' "$STUB_LOG" \
-    && ok "multi-word query percent-encoded into the search URL" \
+case "$o" in *"1. Example Title"*) ok "title parsed" ;; *) bad "no first title: <$o>" ;; esac
+case "$o" in *"https://en.wikipedia.org/wiki/Example_Title"*) ok "wikimedia URL built from key" ;; *) bad "bad url: <$o>" ;; esac
+case "$o" in *"Demo page — A snippet about it."*) ok "description + html-stripped excerpt parsed" ;; *) bad "no snippet: <$o>" ;; esac
+case "$o" in *"2. Other & Co"*) ok "second result numbered" ;; *) bad "no second result: <$o>" ;; esac
+grep -q 'api.wikimedia.org/core/v1/wikipedia/en/search/page?q=zish%20shell' "$STUB_LOG" \
+    && ok "multi-word query percent-encoded into Wikimedia search URL" \
     || bad "search URL: $(cat "$STUB_LOG")"
 
 gone
+W search -l fi risto ryti >/dev/null 2>&1
+grep -q 'api.wikimedia.org/core/v1/wikipedia/fi/search/page?q=risto%20ryti' "$STUB_LOG" \
+    && ok "-l fi selects Finnish Wikipedia" \
+    || bad "-l fi URL: $(cat "$STUB_LOG")"
+
+gone
 W s hi >/dev/null 2>&1
-grep -q 'html.duckduckgo.com/html/?q=hi' "$STUB_LOG" && ok "'s' is an alias for search" || bad "s alias: $(cat "$STUB_LOG")"
+grep -q 'api.wikimedia.org/core/v1/wikipedia/en/search/page?q=hi' "$STUB_LOG" && ok "'s' is an alias for search" || bad "s alias: $(cat "$STUB_LOG")"
 
 gone
 o=$(W zish 2>&1 | head -1)
 case "$o" in *"Example Title"*) ok "bare 'web <query>' searches (verb is the query)" ;; *) bad "bare search: <$o>" ;; esac
 
-echo "== search: custom backend template, and empty results =="
+echo "== search: custom backend template, SearXNG JSON, and empty results =="
 gone
 o=$(ZISH_WEB_SEARCH='http://stub/search?q={q}&format=json' W search 'a/b c' 2>&1); rc=$?
 [ "$rc" -eq 0 ] && ok "custom backend exits 0" || bad "custom backend exit $rc: $o"
@@ -133,17 +123,17 @@ grep -q 'http://stub/search?q=a%2Fb%20c&format=json' "$STUB_LOG" \
     && ok "template filled with the percent-encoded query" \
     || bad "backend URL: $(cat "$STUB_LOG")"
 
-printf '<html><body><p>nothing to parse here</p></body></html>\n' > "$T/none.html"
-o=$(STUB_BODY="$T/none.html" W search zish 2>&1); rc=$?
+o=$(ZISH_WEB_SEARCH='http://stub/searx?q={q}&format=json' W search 'test' 2>&1); rc=$?
+[ "$rc" -eq 0 ] && ok "SearXNG JSON backend exits 0" || bad "SearXNG exit $rc: $o"
+case "$o" in *"1. SearX Hit"*) ok "SearXNG JSON title formatted" ;; *) bad "SearXNG output: <$o>" ;; esac
+case "$o" in *"https://example.org/s"*) ok "SearXNG JSON URL formatted" ;; *) bad "SearXNG url: <$o>" ;; esac
+
+printf '{"pages":[]}\n' > "$T/none.json"
+o=$(STUB_BODY="$T/none.json" W search zish 2>&1); rc=$?
 [ "$rc" -eq 1 ] && ok "no parseable results -> exit 1" || bad "no-results exit $rc: $o"
 case "$o" in *"no results parsed"*) ok "no-results says why on stderr" ;; *) bad "diagnostic missing: <$o>" ;; esac
 
 echo "== SIGPIPE: a closed stdout kills web (141), not a quiet 0 =="
-# A filter must die when the reader of its stdout is gone. `head -c1` takes one
-# byte and exits while web still has 128 KiB of page text to write, so the next
-# write must take SIGPIPE — the traditional disposition, which full
-# `std.process.Init` replaces with a no-op handler and `feat.restoreSigpipe()`
-# puts back. Red without it (EPIPE swallowed, exit 0), green (141) with it.
 ZISH_WEB_MAX=1000000 W fetch http://stub/big 2>/dev/null | head -c1 >/dev/null
 rc=${PIPESTATUS[0]}
 [ "$rc" -eq 141 ] && ok "web fetch, stdout reader gone -> exit 141 (SIGPIPE)" \

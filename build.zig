@@ -109,9 +109,9 @@ pub fn build(b: *std.Build) void {
     const feat_layout = b.option([]const u8, "feat-layout", "feat layout: 'system' (default) or 'registry'") orelse "system";
     const registry_layout = std.mem.eql(u8, feat_layout, "registry");
 
-    const core_feats = [_][]const u8{ "cnt", "pk", "frq", "snf", "jls", "jget", "calc", "rand", "para", "gf" };
+    const core_feats = [_][]const u8{ "cnt", "pk", "frq", "snf", "jls", "jget", "calc", "rand", "para", "gf", "fq", "rg", "outline", "spill" };
     const tooling_feats = core_feats ++ [_][]const u8{ "jevx", "mcpc", "web", "verify" };
-    const all_feats = tooling_feats ++ [_][]const u8{ "agent", "team", "budget", "bus", "ask" };
+    const all_feats = tooling_feats ++ [_][]const u8{ "agent", "team", "budget", "bus", "ask", "digest", "fuse", "mem" };
     // -Dfeats takes "core" (default), "tooling", "all", or an explicit
     // comma-separated list ("agent,web") so a packaging step builds exactly
     // what it packs instead of a whole set to throw most of it away. An unknown name fails the build

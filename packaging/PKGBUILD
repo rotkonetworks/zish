@@ -12,6 +12,8 @@ arch=('x86_64')
 url="https://github.com/rotkonetworks/zish"
 license=('MIT')
 depends=('glibc')
+optdepends=('curl: web search/fetch and gf feat installer')
+options=('!debug')
 # zish requires the Zig 0.17 std/build API.
 makedepends=('zig>=0.17.0')
 source=("$pkgname-$pkgver.tar.gz::https://github.com/rotkonetworks/$pkgname/archive/v$pkgver.tar.gz")
@@ -19,15 +21,10 @@ sha256sums=('SKIP')
 
 build() {
     cd "$pkgname-$pkgver"
-    zig build --release=safe
-
-    # Standard feats, staged into $srcdir by the build system that owns them:
-    # build.zig decides which feats exist, which link libc, and the registry
-    # layout. `-Dfeat-layout=registry` writes <root>/standard/<name>/{bin,feat.toml},
-    # which is the shape the shell resolves. A feat's rubrics are compiled into
-    # its binary, the same way the shared library is, so there is no data file
-    # for a package to carry and no way to ship a feat without one.
-    make feats ZISH_FEAT_ROOT="$srcdir/feats"
+    # Single stripped ReleaseSafe build matching the .deb package: ships the
+    # lean core feat tier (including `gf`), while tooling and agent feats
+    # install on demand through `gf install <name>`.
+    zig build --release=safe -Dstrip=true -Dfeats=core
 }
 
 # No check(): `zig build test` builds the test exe in Debug (all modules +
@@ -42,11 +39,12 @@ package() {
     install -Dm644 zish.1 "$pkgdir/usr/share/man/man1/zish.1"
     install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md" 2>/dev/null || true
 
-    # The standard feat set, at the path the shell derives from its own location
-    # (/proc/self/exe -> <prefix>/share/zish/feats). Without this a fresh install
-    # has an empty catalog, and it cannot bootstrap: `gf`, the feat that installs
-    # feats, is itself one of them. A feat the user installs into ~/.zish/feats
-    # shadows the shipped one — the search order already prefers the user root.
+    # The core feat set (including `gf`), at the path the shell derives from its
+    # own location (/proc/self/exe -> <prefix>/share/zish/feats). Without `gf`, a
+    # fresh install has an empty catalog and cannot bootstrap; tooling and agent
+    # feats install on demand via `gf install <name>`. A feat the user installs
+    # into ~/.zish/feats shadows the shipped one — the search order already
+    # prefers the user root.
     install -d "$pkgdir/usr/share/zish/feats/standard"
-    cp -a "$srcdir/feats/standard/." "$pkgdir/usr/share/zish/feats/standard/"
+    cp -a "zig-out/share/zish/feats/standard/." "$pkgdir/usr/share/zish/feats/standard/"
 }
